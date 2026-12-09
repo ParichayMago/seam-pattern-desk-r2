@@ -1,6 +1,6 @@
 /* Seam Pattern Desk: lay two seam edges on a desk, drag them together, match
-   their notches and give the seam an allowance. GTK 3 front end over the
-   model in pattern.c. */
+   their notches, give the seam an allowance and walk it from notch pair to
+   notch pair. GTK 3 front end over the model in pattern.c. */
 #include <glib-unix.h>
 #include <gtk/gtk.h>
 #include <math.h>
@@ -33,6 +33,19 @@
 #define BADGE_STEPS 20     /* and how many times it will */
 #define BADGE_TURN_PX 12.0 /* a twenty-fourth of a turn off its side costs the badge as much as this far out */
 #define BADGE_LEADER_PX 50.0 /* further than this from the notch, the badge is joined to it by a line */
+#define SMALL_NOTCH 0.72   /* size of the marks of a notch the edges are not matched by, beside the one they are */
+#define WALK_GLOW_PX 17.0  /* radius of the light round each notch of the pair the walk is at */
+#define WALK_MARK_PX 9.0   /* and round each of its marks on the cut line */
+#define OPEN_STRETCH_PX 5.0 /* width of the red stretch between the marks of a pair that does not meet */
+#define OPEN_ON_EDGE_PX 9.0 /* and between notches on the edges themselves, which would hide one that narrow */
+#define OPEN_PAST_PX 5.0   /* how far it runs on past each mark, which would otherwise hide a short one */
+#define OPEN_STUB_PX 16.0  /* a long one is that broad only this far in from each mark, and a thin line between */
+#define OPEN_THIN_PX 1.4
+#define STRIP_H 46         /* height of the seam strip under the desk */
+#define STRIP_LINE_Y 21.0  /* where the seam runs across it */
+#define STRIP_TICK_GAP_PX 14.0 /* its ticks are kept this far apart while there is room */
+#define STRIP_HIT_PX 10.0  /* how close to a tick a click on the strip must be */
+#define REVEAL_PX 28.0     /* a pair the walk steps to is brought at least this far inside the desk */
 
 typedef enum { DRAG_NONE, DRAG_PIECE, DRAG_PAN } DragKind;
 
@@ -55,6 +68,10 @@ typedef struct {
     gboolean seam_valid, one_seam;
     Vec off[PIECE_COUNT];
     CutLine seam;
+    /* How the marks of every notch pair sit; worked out with the seam. */
+    gboolean pairs_valid;
+    int pairs;
+    PairCheck *pair;
 } CutCache;
 
 typedef struct {
@@ -62,6 +79,11 @@ typedef struct {
     GtkWidget *tag;
     GtkWidget *total, *before, *after;
 } PiecePanel;
+
+/* A notch pair's row in the panel's list. */
+typedef struct {
+    GtkWidget *row, *along[PIECE_COUNT], *state;
+} PairRow;
 
 typedef struct {
     Pattern pat;
@@ -71,6 +93,8 @@ typedef struct {
 
     int selected;
     int hover;
+    int walk;        /* the notch pair the seam walk is at, or -1 when not walking */
+    int strip_hover; /* the tick of the seam strip under the pointer, or -1 */
 
     double scale; /* px per mm */
     Vec origin;   /* desk position at the canvas's top-left corner */
@@ -100,14 +124,23 @@ typedef struct {
     guint save_timer;
     char *save_error;  /* why the last save failed, while that is still true */
 
-    GtkWidget *window, *canvas, *hint;
-    GtkWidget *btn_match, *btn_flip, *btn_reset, *btn_undo, *btn_redo;
+    GtkWidget *window, *canvas, *strip, *hint;
+    GtkWidget *open_count, *btn_next_open; /* beside the strip: the pairs yet to meet, and on to the next */
+    int open_sized; /* the number of pairs the count has been given room for */
+    GtkWidget *btn_match, *btn_flip, *btn_reset, *btn_undo, *btn_redo, *btn_walk;
+    gboolean syncing_walk; /* the Walk seam button is being set by the desk, not pressed */
     GtkWidget *btn_zoom_out, *btn_fit, *btn_zoom_in;
     PiecePanel panel[PIECE_COUNT];
     GtkWidget *match_status, *gap_x, *gap_y;
     GtkWidget *diff_caption, *diff_before, *diff_after, *diff_total;
     GtkWidget *allow_entry, *allow_minus, *allow_plus, *allow_shown, *allow_note, *allow_swap;
     gboolean filling_entry; /* the width box is being filled in by the desk, not typed into */
+    GtkWidget *pair_list, *pair_scroll; /* the notch pairs, row by row in seam order */
+    GArray *pair_rows;
+    int pair_list_walk; /* the pair whose row was last brought into view */
+    GtkWidget *panel_box, *panel_scroll; /* the side panel, and what scrolls it when the window is short */
+    guint reveal_idle;      /* the row of the pair the walk is at is about to be brought into view */
+    gboolean pair_list_new; /* a pattern has just been opened: the list starts from its top */
 
     const char *cursor; /* name of the cursor currently shown over the desk */
     char *report_path;
@@ -124,17 +157,48 @@ static const double PAPER_RGB[3] = { 0.969, 0.957, 0.925 };
 static const double GAP_RGB[3] = { 0.780, 0.110, 0.420 };
 /* The seam's one cut line belongs to both pieces, so takes neither's colour. */
 static const double SEAM_RGB[3] = { 0.130, 0.150, 0.200 };
+/* Lights the notch pair the walk is at; unlike anything else on the desk. */
+static const double WALK_RGB[3] = { 0.960, 0.720, 0.060 };
+/* A pair whose marks sit apart, and one with a mark missing. */
+static const double APART_RGB[3] = { 0.780, 0.160, 0.100 };
+static const double UNMARKED_RGB[3] = { 0.400, 0.400, 0.420 };
+static const double STRIP_INK_RGB[3] = { 0.330, 0.320, 0.290 }; /* the seam drawn out on the strip */
 static const char *GAP_HEX = "#c71c6b";
 
-/* Where the "Notches matched" badge is drawn on the canvas. */
+/* Where a badge, such as "Notches matched", is drawn on the canvas. */
 typedef struct {
     double x, y, w, h;
     gboolean leader; /* too far from the notch to read as its label: joined to it by a line */
     Vec from, to;
 } Badge;
 
+/* What the desk says about the notch pair the walk is at: a badge beside the
+   pair's marks, kept off the red stretch (`line`) from one mark to the other
+   while they sit apart. */
+typedef struct {
+    Badge badge;
+    char text[64];
+    const double *rgb;
+    gboolean line;
+    Vec from, to;
+} Callout;
+
+/* The seam strip: the seam drawn out straight from `x0` to `x1`, with the
+   tick of each notch pair at `x`. */
+typedef struct {
+    double x0, x1;
+    int n;
+    double *x;
+    double caption_w;
+} Strip;
+
 static void update_all(App *a);
 static gboolean match_badge(App *a, Badge *out);
+static gboolean walk_callout(App *a, Callout *out);
+static void strip_layout(App *a, Strip *s);
+static gboolean open_stretch(App *a, int k, Vec *from, Vec *to);
+static void schedule_reveal(App *a);
+static GtkWidget *plain_label(const char *text, const char *css_class, double xalign);
 static void update_hint(App *a);
 
 /* ---- cut lines ----------------------------------------------------------- */
@@ -180,8 +244,33 @@ static const CutLine *seam_line(App *a)
         for (int k = 0; k < PIECE_COUNT; k++)
             c->off[k] = p->piece[k].offset;
         c->seam_valid = TRUE;
+        c->pairs_valid = FALSE;
     }
     return c->one_seam ? &c->seam : NULL;
+}
+
+/* How the two marks of notch pair k sit as the pieces lie: on the cut lines
+   as the desk draws them, or on the edges themselves when there is no seam
+   allowance. Worked out again only when the cut lines are. */
+static const PairCheck *pair_check(App *a, int k)
+{
+    CutCache *c = &a->cut;
+    const CutLine *seam = seam_line(a);
+    if (!c->pairs_valid) {
+        c->pairs = pattern_pairs(&a->pat);
+        c->pair = g_renew(PairCheck, c->pair, c->pairs);
+        for (int j = 0; j < c->pairs; j++)
+            pattern_pair_check(&a->pat, j, c->line, seam, &c->pair[j]);
+        c->pairs_valid = TRUE;
+    }
+    return &c->pair[k];
+}
+
+/* How big the marks of pair k's notches are drawn: full size for the pair
+   the edges are matched by, smaller for the rest. */
+static double notch_size(const App *a, int k)
+{
+    return k == pattern_match_pair(&a->pat) ? 1.0 : SMALL_NOTCH;
 }
 
 /* Desk bounds of piece i together with its cut line. */
@@ -252,28 +341,21 @@ static void zoom_centre(App *a, double factor)
             gtk_widget_get_allocated_height(a->canvas) / 2.0);
 }
 
-/* Where piece i's notch mark on its cut line starts and stops on the canvas.
-   False when the cut line does not pass the notch, or passes so close to it
-   on the screen that the notch's own mark is in the way. */
-static gboolean cut_notch_px(App *a, int i, Vec *from, Vec *to)
+/* Where the mark of piece i's notch of pair k on its cut line starts and
+   stops on the canvas. False when the cut line does not pass the notch, or
+   passes so close to it on the screen that the notch's own mark is in the way. */
+static gboolean cut_notch_px(App *a, int k, int i, Vec *from, Vec *to)
 {
-    const Piece *pc = &a->pat.piece[i];
-    const CutLine *seam = seam_line(a);
-    Vec at, tick;
-    if (seam) {
-        if (!pattern_seam_notch(&a->pat, i, seam, &at, &tick))
-            return FALSE;
-    } else {
-        if (!pattern_cut_notch(&a->pat, i, cut_line(a, i), &at, &tick))
-            return FALSE;
-        at = (Vec){ at.x + pc->offset.x, at.y + pc->offset.y };
-    }
-    Vec start = to_px(a, at);
-    Vec notch = to_px(a, piece_notch(pc));
+    const PairCheck *pair = pair_check(a, k);
+    if (!pair->on_cut || !pair->marked[i])
+        return FALSE;
+    Vec tick = pair->tick[i];
+    Vec start = to_px(a, pair->mark[i]);
+    Vec notch = to_px(a, pattern_pair_notch(&a->pat, k, i));
     double len = CUT_TICK_PX;
     /* A mark pointing back at the notch stops short of the notch's dot. */
     if ((notch.x - start.x) * tick.x + (notch.y - start.y) * tick.y > 0.0)
-        len = fmin(len, hypot(notch.x - start.x, notch.y - start.y) - NOTCH_DOT_PX - 3.0);
+        len = fmin(len, hypot(notch.x - start.x, notch.y - start.y) - NOTCH_DOT_PX * notch_size(a, k) - 3.0);
     if (len < 3.0)
         return FALSE;
     *from = start;
@@ -601,6 +683,202 @@ static void act_select(App *a, int piece)
     update_all(a);
 }
 
+/* Pans the desk, if it has to, so that the pair the walk is at is on show:
+   both its notches and both its marks. Nothing on the desk moves. */
+static void walk_reveal(App *a)
+{
+    const PairCheck *pair = pair_check(a, a->walk);
+    double w = gtk_widget_get_allocated_width(a->canvas);
+    double h = gtk_widget_get_allocated_height(a->canvas);
+    if (w <= RULER_W + 2 * REVEAL_PX || h <= RULER_H + 2 * REVEAL_PX)
+        return;
+    Vec lo = to_px(a, pattern_pair_notch(&a->pat, a->walk, 0)), hi = lo;
+    for (int i = 0; i < PIECE_COUNT; i++)
+        for (int mark = 0; mark < 2; mark++) {
+            if (mark && !(pair->on_cut && pair->marked[i]))
+                continue;
+            Vec at = to_px(a, mark ? pair->mark[i] : pattern_pair_notch(&a->pat, a->walk, i));
+            lo = (Vec){ fmin(lo.x, at.x), fmin(lo.y, at.y) };
+            hi = (Vec){ fmax(hi.x, at.x), fmax(hi.y, at.y) };
+        }
+    if (lo.x >= RULER_W + REVEAL_PX && lo.y >= RULER_H + REVEAL_PX && hi.x <= w - REVEAL_PX &&
+        hi.y <= h - REVEAL_PX)
+        return;
+    /* Bring the pair to the middle of the desk; when its two edges lie too
+       far apart to show both at this zoom, the selected edge's notch. */
+    Vec mid = { (lo.x + hi.x) / 2.0, (lo.y + hi.y) / 2.0 };
+    if (hi.x - lo.x > w - RULER_W - 2 * REVEAL_PX || hi.y - lo.y > h - RULER_H - 2 * REVEAL_PX)
+        mid = to_px(a, pattern_pair_notch(&a->pat, a->walk, a->selected));
+    a->origin.x += (mid.x - (RULER_W + (w - RULER_W) / 2.0)) / a->scale;
+    a->origin.y += (mid.y - (RULER_H + (h - RULER_H) / 2.0)) / a->scale;
+    a->auto_fit = FALSE;
+}
+
+/* Puts the seam walk at notch pair k, or ends it when k is negative. The
+   walk only looks: the edges, the cut lines and the undo history stay as
+   they are. */
+static void walk_go(App *a, int k)
+{
+    if (can_edit(a)) {
+        int last = pattern_pairs(&a->pat) - 1;
+        k = k < 0 ? -1 : MIN(k, last);
+        if (k != a->walk) {
+            a->walk = k;
+            if (k >= 0)
+                walk_reveal(a);
+        }
+    }
+    update_all(a);
+}
+
+/* What the walk finds at notch pair k, in words. */
+static char *pair_summary(App *a, int k)
+{
+    const PairCheck *pair = pair_check(a, k);
+    GString *s = g_string_new(NULL);
+    g_string_append_printf(s, "Pair %d of %d: ", k + 1, pattern_pairs(&a->pat));
+    if (!pair->on_cut) {
+        if (pair->state == PAIR_MEETS)
+            g_string_append(s, "the notches meet");
+        else
+            g_string_append_printf(s, "the notches sit %.1f mm apart", pair->gap);
+        g_string_append(s, " on the seam (no seam allowance set)");
+    } else if (pair->state == PAIR_UNMARKED) {
+        if (!pair->marked[0] && !pair->marked[1])
+            g_string_append(s, "no cut line passes either notch, so there are no marks to check");
+        else
+            g_string_append_printf(s, "no cut line passes the notch on %s, so it has no mark to check",
+                                   a->pat.piece[pair->marked[0] ? 1 : 0].name);
+    } else {
+        if (pair->state == PAIR_MEETS)
+            g_string_append(s, "the marks meet");
+        else
+            g_string_append_printf(s, "the marks sit %.1f mm apart", pair->gap);
+        g_string_append_printf(s, " on the cut line, %.1f mm from the seam", a->pat.allowance);
+    }
+    return g_string_free(s, FALSE);
+}
+
+/* How many notch pairs are still open: their marks do not meet as the edges
+   lie at this seam allowance, or there is no cut line to mark them on. */
+static int open_pairs(App *a, int *unmarked)
+{
+    int open = 0, pairs = a->loaded ? pattern_pairs(&a->pat) : 0;
+    if (unmarked)
+        *unmarked = 0;
+    for (int k = 0; k < pairs; k++) {
+        PairState state = pair_check(a, k)->state;
+        open += state != PAIR_MEETS;
+        if (unmarked)
+            *unmarked += state == PAIR_UNMARKED;
+    }
+    return open;
+}
+
+/* The first open pair after the one the walk is at, or before it when dir is
+   negative, going on round the end of the seam; from the start of the seam
+   (or its end) when it is not being walked. The walk's own pair when that
+   is the only open one, -1 when every pair meets. */
+static int open_pair_next(App *a, int dir)
+{
+    int pairs = a->loaded ? pattern_pairs(&a->pat) : 0;
+    int from = a->walk >= 0 ? a->walk : dir > 0 ? -1 : pairs;
+    for (int step = 1; step <= pairs; step++) {
+        int k = ((from + (dir > 0 ? step : -step)) % pairs + pairs) % pairs;
+        if (pair_check(a, k)->state != PAIR_MEETS)
+            return k;
+    }
+    return -1;
+}
+
+/* Puts the walk at the next open pair, passing over those that meet, and
+   starts it there when the seam is not being walked. */
+static void walk_to_open(App *a, int dir)
+{
+    if (!can_edit(a))
+        return;
+    int k = open_pair_next(a, dir);
+    if (k >= 0)
+        walk_go(a, k);
+}
+
+/* What stands beside the strip: how many pairs are still open. */
+static void open_count_text(int open, int pairs, char *buf, size_t size)
+{
+    if (open > 0)
+        g_snprintf(buf, size, "%d of %d open", open, pairs);
+    else if (pairs == 1)
+        g_snprintf(buf, size, "Pair meets");
+    else
+        g_snprintf(buf, size, "All %d meet", pairs);
+}
+
+static void update_open(App *a)
+{
+    GtkStyleContext *style = gtk_widget_get_style_context(a->open_count);
+    gboolean idle = a->loaded && a->drag == DRAG_NONE;
+    int pairs = a->loaded ? pattern_pairs(&a->pat) : 0, unmarked = 0;
+    int open = open_pairs(a, &unmarked), next = idle ? open_pair_next(a, 1) : -1;
+    char buf[48] = "";
+    char *tip = NULL;
+    if (a->loaded) {
+        open_count_text(open, pairs, buf, sizeof buf);
+        GString *s = g_string_new(NULL);
+        if (open == 0)
+            g_string_append_printf(s, pairs == 1 ? "The notch pair meets" : "All %d notch pairs meet", pairs);
+        else
+            g_string_append_printf(s, "%d of %d notch pair%s still open: %s not meet", open, pairs,
+                                   pairs == 1 ? "" : "s", open == 1 ? "it does" : "they do");
+        if (a->pat.allowance > 0.0)
+            g_string_append_printf(s, " on the cut line at this %.1f mm seam allowance.", a->pat.allowance);
+        else
+            g_string_append(s, " on the seam (no seam allowance set).");
+        if (unmarked > 0)
+            g_string_append_printf(s, " %d of them %s no cut line to be marked on.", unmarked,
+                                   unmarked == 1 ? "has" : "have");
+        tip = g_string_free(s, FALSE);
+    }
+    if (pairs != a->open_sized) {
+        /* Room for the widest count there can be, so the strip beside it
+           keeps its width, and its ticks their places, as pairs come to meet. */
+        int widest = 0, tw = 0;
+        for (int n = 0; n <= pairs; n++) {
+            char text[48];
+            open_count_text(n, pairs, text, sizeof text);
+            PangoLayout *pl = gtk_widget_create_pango_layout(a->open_count, text);
+            pango_layout_get_pixel_size(pl, &tw, NULL);
+            g_object_unref(pl);
+            widest = MAX(widest, tw);
+        }
+        gtk_widget_set_size_request(a->open_count, pairs > 0 ? widest + 2 : -1, -1);
+        a->open_sized = pairs;
+    }
+    gtk_label_set_text(GTK_LABEL(a->open_count), buf);
+    gtk_widget_set_tooltip_text(a->open_count, tip);
+    g_free(tip);
+    if (a->loaded && open > 0) {
+        gtk_style_context_add_class(style, "some-open");
+        gtk_style_context_remove_class(style, "none-open");
+    } else {
+        gtk_style_context_add_class(style, "none-open");
+        gtk_style_context_remove_class(style, "some-open");
+    }
+    /* Nowhere to go when no pair is open, or only the one the walk is at. */
+    gtk_widget_set_sensitive(a->btn_next_open, next >= 0 && next != a->walk);
+}
+
+/* What pointing at pair k's tick on the strip says: how its marks sit and
+   the distance between them, and how far along each edge the pair is. */
+static char *tick_tip(App *a, int k)
+{
+    char *found = pair_summary(a, k);
+    char *text = g_strdup_printf("%s.\n%.1f mm along %s, %.1f mm along %s.", found,
+                                 pattern_pair_along(&a->pat, k, 0), a->pat.piece[0].name,
+                                 pattern_pair_along(&a->pat, k, 1), a->pat.piece[1].name);
+    g_free(found);
+    return text;
+}
+
 static void set_title(App *a)
 {
     if (a->loaded && a->path) {
@@ -648,6 +926,9 @@ static gboolean load_pattern(App *a, const char *path, char **err)
     }
     a->saved = current_layout(a);
     a->hover = -1;
+    a->walk = -1;
+    a->strip_hover = -1;
+    a->pair_list_new = TRUE;
     a->drag = DRAG_NONE;
     g_array_set_size(a->undo, 0);
     g_array_set_size(a->redo, 0);
@@ -907,6 +1188,116 @@ static void update_panel(App *a)
     set_diff(a->diff_total, p1->len_total - p0->len_total);
 }
 
+/* Brings the row of the pair the walk is at into view: within the list when
+   the seam has more pairs than it shows at once, and the list within the
+   panel when the window is too short for all of the panel. */
+static gboolean reveal_pair_row(gpointer data)
+{
+    App *a = data;
+    a->reveal_idle = 0;
+    if (!a->loaded || a->walk < 0 || a->walk >= (int)a->pair_rows->len)
+        return G_SOURCE_REMOVE;
+    GtkWidget *row = g_array_index(a->pair_rows, PairRow, a->walk).row;
+    GtkAllocation at;
+    int x = 0, y = 0;
+    gtk_widget_get_allocation(row, &at);
+    if (at.height <= 1)
+        return G_SOURCE_REMOVE;
+    gtk_adjustment_clamp_page(gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(a->pair_scroll)), at.y,
+                              at.y + at.height);
+    if (gtk_widget_translate_coordinates(row, a->panel_box, 0, 0, &x, &y))
+        gtk_adjustment_clamp_page(gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(a->panel_scroll)),
+                                  y - 4.0, y + at.height + 4.0);
+    return G_SOURCE_REMOVE;
+}
+
+/* Not at once: the rows may be about to move, as they do when a note comes
+   or goes above the list. */
+static void schedule_reveal(App *a)
+{
+    if (!a->reveal_idle)
+        a->reveal_idle = g_idle_add(reveal_pair_row, a);
+}
+
+/* The panel's list of notch pairs, in order along the seam: how far along
+   each edge the pair's notch sits, and how its marks sit at this allowance.
+   The row of the pair the walk is at is lit, and kept in view. */
+static void update_pair_list(App *a)
+{
+    int pairs = a->loaded ? pattern_pairs(&a->pat) : 0;
+    if ((int)a->pair_rows->len != pairs) {
+        for (guint k = 0; k < a->pair_rows->len; k++)
+            gtk_widget_destroy(g_array_index(a->pair_rows, PairRow, k).row);
+        g_array_set_size(a->pair_rows, 0);
+        char digits[16];
+        int num_chars = g_snprintf(digits, sizeof digits, "%d", pairs);
+        for (int k = 0; k < pairs; k++) {
+            PairRow pr;
+            pr.row = gtk_list_box_row_new();
+            /* A click on a row must not take the arrow keys away from the desk. */
+            gtk_widget_set_can_focus(pr.row, FALSE);
+            GtkWidget *box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 3);
+            gtk_container_add(GTK_CONTAINER(pr.row), box);
+            g_snprintf(digits, sizeof digits, "%d", k + 1);
+            GtkWidget *num = plain_label(digits, "pair-num", 1.0);
+            gtk_label_set_width_chars(GTK_LABEL(num), num_chars);
+            gtk_widget_set_margin_end(num, 5);
+            gtk_box_pack_start(GTK_BOX(box), num, FALSE, FALSE, 0);
+            for (int i = 0; i < PIECE_COUNT; i++) {
+                if (i)
+                    gtk_box_pack_start(GTK_BOX(box), plain_label("\u00b7", "dim", 0.5), FALSE, FALSE, 0);
+                pr.along[i] = plain_label("", i ? "edge1" : "edge0", 1.0);
+                gtk_box_pack_start(GTK_BOX(box), pr.along[i], FALSE, FALSE, 0);
+            }
+            gtk_box_pack_start(GTK_BOX(box), plain_label("mm", "dim", 0.0), FALSE, FALSE, 0);
+            pr.state = plain_label("", "pair-state", 1.0);
+            gtk_label_set_ellipsize(GTK_LABEL(pr.state), PANGO_ELLIPSIZE_END);
+            gtk_label_set_max_width_chars(GTK_LABEL(pr.state), 15);
+            gtk_box_pack_end(GTK_BOX(box), pr.state, TRUE, TRUE, 0);
+            gtk_container_add(GTK_CONTAINER(a->pair_list), pr.row);
+            g_array_append_val(a->pair_rows, pr);
+        }
+        gtk_widget_show_all(a->pair_list);
+        /* Room for three rows at least; more pairs than there is room for
+           scroll within the list. */
+        int row_h = -1;
+        if (pairs > 0)
+            gtk_widget_get_preferred_height(g_array_index(a->pair_rows, PairRow, 0).row, &row_h, NULL);
+        gtk_scrolled_window_set_min_content_height(GTK_SCROLLED_WINDOW(a->pair_scroll),
+                                                   pairs > 0 ? MIN(pairs, 3) * row_h : -1);
+        a->pair_list_walk = -1;
+    }
+    for (int k = 0; k < pairs; k++) {
+        PairRow *pr = &g_array_index(a->pair_rows, PairRow, k);
+        const PairCheck *pair = pair_check(a, k);
+        char buf[48];
+        for (int i = 0; i < PIECE_COUNT; i++) {
+            g_snprintf(buf, sizeof buf, "%.1f", pattern_pair_along(&a->pat, k, i));
+            gtk_label_set_text(GTK_LABEL(pr->along[i]), buf);
+        }
+        if (pair->state == PAIR_MEETS)
+            g_snprintf(buf, sizeof buf, "\u2713 meets");
+        else if (pair->state == PAIR_APART)
+            g_snprintf(buf, sizeof buf, "%.1f mm apart", pair->gap);
+        else
+            g_snprintf(buf, sizeof buf, "no mark");
+        gtk_label_set_text(GTK_LABEL(pr->state), buf);
+        set_class(pr->state, "meets", pair->state == PAIR_MEETS);
+        set_class(pr->state, "apart", pair->state == PAIR_APART);
+        set_class(pr->state, "unmarked", pair->state == PAIR_UNMARKED);
+        set_class(pr->row, "walk-here", k == a->walk);
+    }
+    if (a->pair_list_new) {
+        a->pair_list_new = FALSE;
+        gtk_adjustment_set_value(gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(a->pair_scroll)), 0.0);
+        gtk_adjustment_set_value(gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(a->panel_scroll)), 0.0);
+    }
+    if (a->walk != a->pair_list_walk) {
+        a->pair_list_walk = a->walk;
+        schedule_reveal(a);
+    }
+}
+
 static void update_hint(App *a)
 {
     const char *text;
@@ -920,7 +1311,11 @@ static void update_hint(App *a)
         text = "Notches matched \u2014 release to leave the edge here.";
     else if (a->drag == DRAG_PIECE)
         text = "Bring the notches together and they snap. Hold Ctrl to place freely, Esc to cancel.";
-    else if (pattern_matched(&a->pat))
+    else if (a->walk >= 0) {
+        char *found = pair_summary(a, a->walk);
+        text = problem = g_strdup_printf("%s. \u2190 \u2192 step, N next open, Esc ends.", found);
+        g_free(found);
+    } else if (pattern_matched(&a->pat))
         text = "Notches matched. Compare the seam lengths on each side of the notch in the panel.";
     else
         text = "Drag an edge towards the other; the notches snap together when they meet. "
@@ -1045,7 +1440,7 @@ static void write_report(App *a)
                     ox + cx + (int)lround(stop.x), oy + cy + (int)lround(stop.y));
                 /* The notch mark on it: where it starts and stops. */
                 Vec from, to;
-                if (cut_notch_px(a, i, &from, &to)) {
+                if (cut_notch_px(a, pattern_match_pair(&a->pat), i, &from, &to)) {
                     g_string_append_printf(s, "piece%d.cut_notch=%s", i,
                                            g_ascii_formatd(num, sizeof num, "%.2f", ox + cx + from.x));
                     g_string_append_printf(s, ",%s",
@@ -1092,7 +1487,103 @@ static void write_report(App *a)
         g_string_append_printf(s, "allowance=%s\n",
                                g_ascii_formatd(num, sizeof num, "%.3f", a->pat.allowance));
         g_string_append_printf(s, "allowance_swapped=%d\n", a->pat.allowance_swapped);
+
+        /* The seam walk: where it is, each notch pair's tick on the strip
+           and how the pair's marks sit. */
+        int pairs = pattern_pairs(&a->pat), sx = 0, sy = 0;
+        Strip strip;
+        strip_layout(a, &strip);
+        gtk_widget_translate_coordinates(a->strip, a->window, 0, 0, &sx, &sy);
+        g_string_append_printf(s, "pairs=%d\nmatch_pair=%d\nwalk=%d\n", pairs,
+                               pattern_match_pair(&a->pat), a->walk);
+        g_string_append_printf(s, "strip=%d,%d,%d,%d\n", ox + sx, oy + sy,
+                               gtk_widget_get_allocated_width(a->strip),
+                               gtk_widget_get_allocated_height(a->strip));
+        for (int k = 0; k < pairs && k < 64; k++) {
+            static const char *const states[] = { "meets", "apart", "unmarked" };
+            const PairCheck *pair = pair_check(a, k);
+            g_string_append_printf(s, "pair%d.tick=%d,%d\n", k, ox + sx + (int)lround(strip.x[k]),
+                                   oy + sy + (int)STRIP_LINE_Y);
+            g_string_append_printf(s, "pair%d.state=%s\n", k, states[pair->state]);
+            g_string_append_printf(s, "pair%d.along=%s", k,
+                                   g_ascii_formatd(num, sizeof num, "%.3f", pattern_pair_along(&a->pat, k, 0)));
+            g_string_append_printf(s, ",%s\n",
+                                   g_ascii_formatd(num, sizeof num, "%.3f", pattern_pair_along(&a->pat, k, 1)));
+            if (k < (int)a->pair_rows->len) {
+                /* The pair's row in the panel's list: its middle on the
+                   screen, and what it reads. */
+                const PairRow *pr = &g_array_index(a->pair_rows, PairRow, k);
+                char key[32];
+                g_snprintf(key, sizeof key, "pair%d.row", k);
+                report_control(a, s, key, pr->row, ox, oy);
+                g_string_append_printf(s, "pair%d.row_text=%s \u00b7 %s mm, %s\n", k,
+                                       gtk_label_get_text(GTK_LABEL(pr->along[0])),
+                                       gtk_label_get_text(GTK_LABEL(pr->along[1])),
+                                       gtk_label_get_text(GTK_LABEL(pr->state)));
+            }
+            g_string_append_printf(s, "pair%d.on_cut=%d\n", k, pair->on_cut);
+            g_string_append_printf(s, "pair%d.notch_screen=", k);
+            for (int i = 0; i < PIECE_COUNT; i++) {
+                Vec at = to_px(a, pattern_pair_notch(&a->pat, k, i));
+                g_string_append_printf(s, "%s%d,%d", i ? "," : "", ox + cx + (int)lround(at.x),
+                                       oy + cy + (int)lround(at.y));
+            }
+            g_string_append_c(s, '\n');
+            if (pair->state == PAIR_UNMARKED)
+                continue;
+            Vec from, to;
+            if (open_stretch(a, k, &from, &to))
+                g_string_append_printf(s, "pair%d.stretch=%d,%d,%d,%d\n", k, ox + cx + (int)lround(from.x),
+                                       oy + cy + (int)lround(from.y), ox + cx + (int)lround(to.x),
+                                       oy + cy + (int)lround(to.y));
+            g_string_append_printf(s, "pair%d.gap=%s\n", k,
+                                   g_ascii_formatd(num, sizeof num, "%.3f", pair->gap));
+            g_string_append_printf(s, "pair%d.mark_screen=", k);
+            for (int i = 0; i < PIECE_COUNT; i++) {
+                Vec at = to_px(a, pair->mark[i]);
+                g_string_append_printf(s, "%s%d,%d", i ? "," : "", ox + cx + (int)lround(at.x),
+                                       oy + cy + (int)lround(at.y));
+            }
+            g_string_append_printf(s, "\npair%d.mark=", k);
+            for (int i = 0; i < PIECE_COUNT; i++) {
+                g_string_append_printf(s, "%s%s", i ? "," : "",
+                                       g_ascii_formatd(num, sizeof num, "%.4f", pair->mark[i].x));
+                g_string_append_printf(s, ",%s", g_ascii_formatd(num, sizeof num, "%.4f", pair->mark[i].y));
+            }
+            g_string_append_c(s, '\n');
+        }
+        g_free(strip.x);
+        g_string_append_printf(s, "strip_hover=%d\n", a->strip_hover);
+        if (a->strip_hover >= 0 && a->strip_hover < pairs) {
+            char *tip = tick_tip(a, a->strip_hover);
+            g_string_append_printf(s, "strip_tip=%s\n", g_strdelimit(tip, "\n", '/'));
+            g_free(tip);
+        }
+        g_string_append_printf(s, "open=%d\nopen_text=%s\n", open_pairs(a, NULL),
+                               gtk_label_get_text(GTK_LABEL(a->open_count)));
+        Callout callout;
+        if (walk_callout(a, &callout)) {
+            int left = (int)floor(callout.badge.x), top = (int)floor(callout.badge.y);
+            g_string_append_printf(s, "walk_badge=%d,%d,%d,%d\n", ox + cx + left, oy + cy + top,
+                                   (int)ceil(callout.badge.x + callout.badge.w) - left,
+                                   (int)ceil(callout.badge.y + callout.badge.h) - top);
+            g_string_append_printf(s, "walk_badge_text=%s\n", callout.text);
+        }
     }
+    report_control(a, s, "walk_button", a->btn_walk, ox, oy);
+    int lx = 0, ly = 0;
+    if (gtk_widget_translate_coordinates(a->pair_scroll, a->window, 0, 0, &lx, &ly))
+        g_string_append_printf(s, "pair_list=%d,%d,%d,%d\n", ox + lx, oy + ly,
+                               gtk_widget_get_allocated_width(a->pair_scroll),
+                               gtk_widget_get_allocated_height(a->pair_scroll));
+    if (gtk_widget_translate_coordinates(a->panel_scroll, a->window, 0, 0, &lx, &ly))
+        g_string_append_printf(s, "panel=%d,%d,%d,%d\n", ox + lx, oy + ly,
+                               gtk_widget_get_allocated_width(a->panel_scroll),
+                               gtk_widget_get_allocated_height(a->panel_scroll));
+    report_control(a, s, "open_count", a->open_count, ox, oy);
+    report_control(a, s, "next_open_button", a->btn_next_open, ox, oy);
+    g_string_append_printf(s, "next_open_enabled=%d\n", gtk_widget_get_sensitive(a->btn_next_open));
+    g_string_append_printf(s, "hint=%s\n", gtk_label_get_text(GTK_LABEL(a->hint)));
     g_file_set_contents_full(a->report_path, s->str, (gssize)s->len,
                              G_FILE_SET_CONTENTS_CONSISTENT, 0644, NULL);
     g_string_free(s, TRUE);
@@ -1104,6 +1595,10 @@ static void update_all(App *a)
     gtk_widget_set_sensitive(a->btn_match, idle && !pattern_matched(&a->pat));
     gtk_widget_set_sensitive(a->btn_flip, idle);
     gtk_widget_set_sensitive(a->btn_reset, idle);
+    gtk_widget_set_sensitive(a->btn_walk, idle);
+    a->syncing_walk = TRUE;
+    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(a->btn_walk), a->loaded && a->walk >= 0);
+    a->syncing_walk = FALSE;
     gtk_widget_set_sensitive(a->btn_undo, idle && a->undo->len > 0);
     gtk_widget_set_sensitive(a->btn_redo, idle && a->redo->len > 0);
     gtk_widget_set_sensitive(a->btn_fit, a->loaded);
@@ -1114,8 +1609,11 @@ static void update_all(App *a)
     gtk_widget_set_sensitive(a->allow_plus, idle && a->pat.allowance < MAX_ALLOWANCE_MM);
     gtk_widget_set_sensitive(a->allow_swap, idle && a->pat.allowance > 0.0);
     update_panel(a);
+    update_open(a);
+    update_pair_list(a);
     update_hint(a);
     gtk_widget_queue_draw(a->canvas);
+    gtk_widget_queue_draw(a->strip);
     write_report(a);
     schedule_save(a);
 }
@@ -1441,10 +1939,10 @@ static void draw_gaps(App *a, cairo_t *cr, int i, gboolean bars)
    is trimmed: a small tick from the cut line, in line with the notch. The two
    pieces' ticks take opposite sides of the cut line, so with the notches
    matched they make one straight line and neither hides the other. */
-static void draw_cut_notch(App *a, cairo_t *cr, int i)
+static void draw_cut_notch(App *a, cairo_t *cr, int k, int i)
 {
     Vec from, to;
-    if (!cut_notch_px(a, i, &from, &to))
+    if (!cut_notch_px(a, k, i, &from, &to))
         return;
     cairo_new_path(cr);
     cairo_move_to(cr, from.x, from.y);
@@ -1459,36 +1957,38 @@ static void draw_cut_notch(App *a, cairo_t *cr, int i)
    lie on opposite sides of the edge, so when the notches meet the halves make
    one two-coloured dot and the ticks one straight line, and neither mark can
    hide the other. Drawn after both edges so no line covers them either. */
-static void draw_notch(App *a, cairo_t *cr, int i)
+static void draw_notch(App *a, cairo_t *cr, int k, int i)
 {
-    const Piece *pc = &a->pat.piece[i];
     const double *rgb = PIECE_RGB[i];
-    Vec np = to_px(a, piece_notch(pc));
-    Vec tick = pattern_notch_tick(&a->pat, i);
+    Vec np = to_px(a, pattern_pair_notch(&a->pat, k, i));
+    Vec tick = pattern_pair_tick(&a->pat, k, i);
     double dx = tick.x, dy = tick.y;
     double facing = atan2(dy, dx);
+    /* A notch the edges are not matched by is marked the same way, smaller. */
+    double size = notch_size(a, k), dot = NOTCH_DOT_PX * size, reach = NOTCH_TICK_PX * size;
+    double thick = size < 1.0 ? 0.8 : 1.0;
 
     /* Where the two dots overlap, split the circle evenly between them, so
        neither covers the other however the two edges cross. */
-    Vec op = to_px(a, piece_notch(&a->pat.piece[1 - i]));
-    if (hypot(op.x - np.x, op.y - np.y) < 2 * NOTCH_DOT_PX) {
-        Vec other = pattern_notch_tick(&a->pat, 1 - i);
+    Vec op = to_px(a, pattern_pair_notch(&a->pat, k, 1 - i));
+    if (hypot(op.x - np.x, op.y - np.y) < 2 * dot) {
+        Vec other = pattern_pair_tick(&a->pat, k, 1 - i);
         facing = atan2(dy - other.y, dx - other.x);
     }
 
     /* A paper-coloured edging keeps the tick clear of whatever it crosses. */
     cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
     set_rgb(cr, PAPER_RGB, 0.9);
-    cairo_set_line_width(cr, 5.6);
-    cairo_move_to(cr, np.x + dx * NOTCH_DOT_PX, np.y + dy * NOTCH_DOT_PX);
-    cairo_line_to(cr, np.x + dx * NOTCH_TICK_PX, np.y + dy * NOTCH_TICK_PX);
+    cairo_set_line_width(cr, 5.6 * thick);
+    cairo_move_to(cr, np.x + dx * dot, np.y + dy * dot);
+    cairo_line_to(cr, np.x + dx * reach, np.y + dy * reach);
     cairo_stroke(cr);
 
-    cairo_arc(cr, np.x, np.y, NOTCH_DOT_PX, facing - G_PI / 2, facing + G_PI / 2);
+    cairo_arc(cr, np.x, np.y, dot, facing - G_PI / 2, facing + G_PI / 2);
     cairo_close_path(cr);
     set_rgb(cr, rgb, 1.0);
     cairo_fill(cr);
-    cairo_arc(cr, np.x, np.y, NOTCH_DOT_PX, facing - G_PI / 2, facing + G_PI / 2);
+    cairo_arc(cr, np.x, np.y, dot, facing - G_PI / 2, facing + G_PI / 2);
     set_rgb(cr, PAPER_RGB, 1.0);
     cairo_set_line_cap(cr, CAIRO_LINE_CAP_BUTT);
     cairo_set_line_width(cr, 1.4);
@@ -1496,9 +1996,9 @@ static void draw_notch(App *a, cairo_t *cr, int i)
 
     set_rgb(cr, rgb, 1.0);
     cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
-    cairo_set_line_width(cr, 2.8);
-    cairo_move_to(cr, np.x + dx * (NOTCH_DOT_PX - 1.0), np.y + dy * (NOTCH_DOT_PX - 1.0));
-    cairo_line_to(cr, np.x + dx * NOTCH_TICK_PX, np.y + dy * NOTCH_TICK_PX);
+    cairo_set_line_width(cr, 2.8 * thick);
+    cairo_move_to(cr, np.x + dx * (dot - 1.0), np.y + dy * (dot - 1.0));
+    cairo_line_to(cr, np.x + dx * reach, np.y + dy * reach);
     cairo_stroke(cr);
 }
 
@@ -1576,7 +2076,25 @@ static void draw_gap(App *a, cairo_t *cr)
     g_object_unref(pl);
 }
 
-/* ---- the matched badge ----------------------------------------------------- */
+/* Where draw_gap writes that distance, when the line is long enough for it. */
+static gboolean gap_label_box(App *a, Badge *out)
+{
+    Vec p0 = to_px(a, piece_notch(&a->pat.piece[0]));
+    Vec p1 = to_px(a, piece_notch(&a->pat.piece[1]));
+    if (hypot(p1.x - p0.x, p1.y - p0.y) < 90.0)
+        return FALSE;
+    char buf[48];
+    g_snprintf(buf, sizeof buf, "%.1f mm", pattern_notch_gap(&a->pat));
+    PangoLayout *pl = text_layout(a, buf, 0.9, FALSE);
+    int tw, th;
+    pango_layout_get_pixel_size(pl, &tw, &th);
+    g_object_unref(pl);
+    *out = (Badge){ .x = (p0.x + p1.x) / 2.0 - tw / 2.0 - 6, .y = (p0.y + p1.y) / 2.0 - th / 2.0 - 2,
+                    .w = tw + 12, .h = th + 4 };
+    return TRUE;
+}
+
+/* ---- badges ---------------------------------------------------------------- */
 
 /* A stroke on the desk that the badge keeps `clear` px away from. */
 typedef struct {
@@ -1585,12 +2103,15 @@ typedef struct {
     gboolean cut; /* part of a cut line or of a notch: never to be covered */
 } Bar;
 
-/* What the badge has to keep off, within reach of the matched notch. */
+/* What a badge has to keep off, within reach of the place it labels: the
+   matched notch, or the marks of the pair the walk is at. */
 typedef struct {
     GArray *bars;
     Vec notch;
-    double within; /* strokes further than this from the notch, either way, cannot matter */
+    double ring;   /* the badge stays 6 px clear of a ring this far round that place */
+    double within; /* strokes further than this from the place, either way, cannot matter */
     GdkRectangle name[PIECE_COUNT];
+    const Badge *avoid; /* another label on the desk not to be covered, if any */
     double right, bottom; /* of the canvas */
 } Clutter;
 
@@ -1638,7 +2159,10 @@ static Vec nearest_in_rect(Vec p, double x, double y, double w, double h)
 static gboolean badge_fits(const Clutter *c, double x, double y, double w, double h, gboolean all)
 {
     Vec near = nearest_in_rect(c->notch, x, y, w, h);
-    if (hypot(near.x - c->notch.x, near.y - c->notch.y) < MATCH_RING_PX + 6.0)
+    if (hypot(near.x - c->notch.x, near.y - c->notch.y) < c->ring + 6.0)
+        return FALSE;
+    if (c->avoid && x < c->avoid->x + c->avoid->w + 6 && c->avoid->x - 6 < x + w
+        && y < c->avoid->y + c->avoid->h + 4 && c->avoid->y - 4 < y + h)
         return FALSE;
     if (all) {
         if (x < RULER_W + 4.0 || y < RULER_H + 4.0 || x + w > c->right - 4.0 || y + h > c->bottom - 4.0)
@@ -1656,17 +2180,21 @@ static gboolean badge_fits(const Clutter *c, double x, double y, double w, doubl
     return TRUE;
 }
 
-/* Everything drawn near the matched notch that the badge should not cover. */
+/* Everything drawn near the place a badge labels that it should not cover. */
 static void gather_clutter(App *a, Clutter *c)
 {
     const CutLine *seam = seam_line(a);
     for (int i = 0; i < PIECE_COUNT; i++) {
         const Piece *pc = &a->pat.piece[i];
-        Vec tick = pattern_notch_tick(&a->pat, i), from, to;
-        add_bar(c, c->notch,
-                (Vec){ c->notch.x + tick.x * NOTCH_TICK_PX, c->notch.y + tick.y * NOTCH_TICK_PX }, 6.0, TRUE);
-        if (cut_notch_px(a, i, &from, &to))
-            add_bar(c, from, to, 5.0, TRUE);
+        /* Every notch mark, and every notch's mark on the cut line. */
+        for (int k = 0; k < pattern_pairs(&a->pat); k++) {
+            Vec at = to_px(a, pattern_pair_notch(&a->pat, k, i));
+            Vec tick = pattern_pair_tick(&a->pat, k, i), from, to;
+            double reach = NOTCH_TICK_PX * notch_size(a, k);
+            add_bar(c, at, (Vec){ at.x + tick.x * reach, at.y + tick.y * reach }, 6.0, TRUE);
+            if (cut_notch_px(a, k, i, &from, &to))
+                add_bar(c, from, to, 5.0, TRUE);
+        }
         /* The selected edge's glow and the bands marking its gaps reach 6 px. */
         for (int k = 1; k < pc->n; k++)
             add_bar(c, to_px(a, piece_point(pc, k - 1)), to_px(a, piece_point(pc, k)), 8.0, FALSE);
@@ -1705,32 +2233,34 @@ static Vec badge_side(App *a)
     return dir;
 }
 
-/* Where the "Notches matched" badge goes; false when the notches are not
-   matched. It starts just beyond a notch tick, on the side of the seam away
-   from the cut line, and from there moves out and round the notch as little
-   as it takes to cover nothing: no cut line or notch mark on it, neither
-   edge, neither name, and all of it on show. */
-static gboolean match_badge(App *a, Badge *out)
+/* Finds room for a badge saying `text` beside `anchor` on the canvas. It
+   starts just beyond a notch tick's length from there, on the `side` given,
+   and from there moves out and round as little as it takes to cover nothing:
+   no cut line or notch mark, neither edge, neither name, not the label
+   `avoid` nor the stroke `keep_off`, and all of it on show. */
+static void place_badge(App *a, const char *text, Vec anchor, double ring, Vec side, const Badge *avoid,
+                        const Bar *keep_off, Badge *out)
 {
-    if (!a->loaded || !pattern_matched(&a->pat))
-        return FALSE;
-    PangoLayout *pl = text_layout(a, "\u2713 Notches matched", 0.9, TRUE);
+    PangoLayout *pl = text_layout(a, text, 0.9, TRUE);
     int tw, th;
     pango_layout_get_pixel_size(pl, &tw, &th);
     g_object_unref(pl);
     double w = tw + 16, h = th + 6, reach = NOTCH_TICK_PX + 12.0;
 
-    Clutter c = { .notch = to_px(a, piece_notch(&a->pat.piece[1])),
+    Clutter c = { .notch = anchor,
+                  .ring = ring,
                   .within = reach + BADGE_STEPS * BADGE_STEP_PX + w + h + 10.0,
+                  .avoid = avoid,
                   .right = gtk_widget_get_allocated_width(a->canvas),
                   .bottom = gtk_widget_get_allocated_height(a->canvas) };
     c.bars = g_array_new(FALSE, FALSE, sizeof(Bar));
     gather_clutter(a, &c);
+    if (keep_off)
+        add_bar(&c, keep_off->p, keep_off->q, keep_off->clear, keep_off->cut);
 
-    Vec side = badge_side(a);
     double best = G_MAXDOUBLE;
     for (int all = 1; all >= 0 && best == G_MAXDOUBLE; all--) {
-        /* Round the notch from that side, a twenty-fourth of a turn at a time
+        /* Round the anchor from that side, a twenty-fourth of a turn at a time
            to either hand; the cheapest place that is clear wins. */
         for (int j = 0; j < 24; j++) {
             double turn = (j + 1) / 2 * (G_PI / 12) * (j % 2 ? 1.0 : -1.0);
@@ -1767,10 +2297,69 @@ static gboolean match_badge(App *a, Badge *out)
     double gap = hypot(near.x - c.notch.x, near.y - c.notch.y);
     out->leader = gap > BADGE_LEADER_PX;
     if (out->leader) {
-        out->from = (Vec){ c.notch.x + (near.x - c.notch.x) / gap * MATCH_RING_PX,
-                           c.notch.y + (near.y - c.notch.y) / gap * MATCH_RING_PX };
+        out->from = (Vec){ c.notch.x + (near.x - c.notch.x) / gap * ring,
+                           c.notch.y + (near.y - c.notch.y) / gap * ring };
         out->to = near;
     }
+}
+
+/* Where the "Notches matched" badge goes; false when the notches are not
+   matched. It starts just beyond a notch tick, on the side of the seam away
+   from the cut line. */
+static gboolean match_badge(App *a, Badge *out)
+{
+    if (!a->loaded || !pattern_matched(&a->pat))
+        return FALSE;
+    place_badge(a, "\u2713 Notches matched", to_px(a, piece_notch(&a->pat.piece[1])), MATCH_RING_PX,
+                badge_side(a), NULL, NULL, out);
+    return TRUE;
+}
+
+/* What the desk says about the pair the walk is at, and where; false when
+   the seam is not being walked. The badge goes beside the pair's two marks,
+   beyond the cut line they are on, clear of whatever else labels the desk. */
+static gboolean walk_callout(App *a, Callout *out)
+{
+    if (!a->loaded || a->walk < 0)
+        return FALSE;
+    const PairCheck *pair = pair_check(a, a->walk);
+    Vec notch[PIECE_COUNT], mark[PIECE_COUNT];
+    for (int i = 0; i < PIECE_COUNT; i++) {
+        notch[i] = to_px(a, pattern_pair_notch(&a->pat, a->walk, i));
+        mark[i] = pair->marked[i] ? to_px(a, pair->mark[i]) : notch[i];
+    }
+    memset(out, 0, sizeof *out);
+    if (pair->state == PAIR_MEETS) {
+        g_snprintf(out->text, sizeof out->text, "Pair %d \u2713 %s meet", a->walk + 1,
+                   pair->on_cut ? "marks" : "notches");
+        out->rgb = MATCH_RGB;
+    } else if (pair->state == PAIR_APART) {
+        g_snprintf(out->text, sizeof out->text, "Pair %d \u00b7 %.1f mm apart", a->walk + 1, pair->gap);
+        out->rgb = APART_RGB;
+        out->line = TRUE;
+        out->from = mark[0];
+        out->to = mark[1];
+    } else {
+        g_snprintf(out->text, sizeof out->text, "Pair %d \u00b7 no cut line here", a->walk + 1);
+        out->rgb = UNMARKED_RGB;
+    }
+
+    Vec anchor = { (mark[0].x + mark[1].x) / 2.0, (mark[0].y + mark[1].y) / 2.0 };
+    double half = hypot(mark[1].x - mark[0].x, mark[1].y - mark[0].y) / 2.0;
+    /* Beyond the cut line the marks are on; with no marks there, beyond the
+       first piece's notch tick, which is the side the matched badge leaves. */
+    Vec side = { anchor.x - (notch[0].x + notch[1].x) / 2.0, anchor.y - (notch[0].y + notch[1].y) / 2.0 };
+    double out_px = hypot(side.x, side.y);
+    if (pair->on_cut && pair->state != PAIR_UNMARKED && out_px > 1.0)
+        side = (Vec){ side.x / out_px, side.y / out_px };
+    else
+        side = pattern_pair_tick(&a->pat, a->walk, 0);
+
+    Badge other;
+    gboolean labelled = match_badge(a, &other) || (!pattern_matched(&a->pat) && gap_label_box(a, &other));
+    Bar between = { mark[0], mark[1], 5.0, TRUE };
+    place_badge(a, out->text, anchor, fmin(half, 12.0) + 12.0, side, labelled ? &other : NULL,
+                out->line ? &between : NULL, &out->badge);
     return TRUE;
 }
 
@@ -1801,6 +2390,115 @@ static void draw_match_badge(App *a, cairo_t *cr, const Badge *badge)
     cairo_fill(cr);
     cairo_set_source_rgb(cr, 1, 1, 1);
     show_text(cr, pl, badge->x + 8, badge->y + 3);
+    g_object_unref(pl);
+}
+
+/* Where the red stretch marking pair k as open runs on the desk, from one of
+   its marks to the other and a little way on past each; false for a pair
+   that meets or has a mark missing, which is left bare. */
+static gboolean open_stretch(App *a, int k, Vec *from, Vec *to)
+{
+    const PairCheck *pair = pair_check(a, k);
+    if (pair->state != PAIR_APART)
+        return FALSE;
+    Vec p = to_px(a, pair->mark[0]), q = to_px(a, pair->mark[1]);
+    double len = hypot(q.x - p.x, q.y - p.y);
+    /* On the edges the marks are the notches' dots, which are broader. */
+    double past = OPEN_PAST_PX + (pair->on_cut ? 0.0 : NOTCH_DOT_PX * notch_size(a, k));
+    double ux = len > 1e-6 ? (q.x - p.x) / len : 1.0, uy = len > 1e-6 ? (q.y - p.y) / len : 0.0;
+    *from = (Vec){ p.x - ux * past, p.y - uy * past };
+    *to = (Vec){ q.x + ux * past, q.y + uy * past };
+    return TRUE;
+}
+
+/* Marks every notch pair that does not meet with a red stretch between its
+   two marks. It goes down before the cut lines and the edges, which are then
+   drawn over it exactly as they always are. */
+static void draw_open_stretches(App *a, cairo_t *cr)
+{
+    int pairs = pattern_pairs(&a->pat);
+    Vec from, to;
+    cairo_save(cr);
+    cairo_new_path(cr);
+    cairo_set_dash(cr, NULL, 0, 0);
+    cairo_set_line_cap(cr, CAIRO_LINE_CAP_BUTT);
+    set_rgb(cr, APART_RGB, 1.0);
+    for (int k = 0; k < pairs; k++) {
+        if (!open_stretch(a, k, &from, &to))
+            continue;
+        double len = hypot(to.x - from.x, to.y - from.y);
+        gboolean on_cut = pair_check(a, k)->on_cut;
+        double broad = on_cut ? OPEN_STRETCH_PX : OPEN_ON_EDGE_PX;
+        /* Where the edges lie far apart the stretch is long, and broad all
+           the way it would be a bar across the desk for every pair. */
+        double stub = OPEN_PAST_PX + OPEN_STUB_PX + (on_cut ? 0.0 : NOTCH_DOT_PX * notch_size(a, k));
+        if (len <= 2.5 * stub) {
+            cairo_move_to(cr, from.x, from.y);
+            cairo_line_to(cr, to.x, to.y);
+            cairo_set_line_width(cr, broad);
+            cairo_stroke(cr);
+            continue;
+        }
+        double ux = (to.x - from.x) / len, uy = (to.y - from.y) / len;
+        cairo_move_to(cr, from.x, from.y);
+        cairo_line_to(cr, from.x + ux * stub, from.y + uy * stub);
+        cairo_move_to(cr, to.x - ux * stub, to.y - uy * stub);
+        cairo_line_to(cr, to.x, to.y);
+        cairo_set_line_width(cr, broad);
+        cairo_stroke(cr);
+        cairo_move_to(cr, from.x + ux * stub, from.y + uy * stub);
+        cairo_line_to(cr, to.x - ux * stub, to.y - uy * stub);
+        cairo_set_line_width(cr, OPEN_THIN_PX);
+        cairo_stroke(cr);
+    }
+    cairo_restore(cr);
+}
+
+/* Lights the notch pair the walk is at: a ring of light round the pair's
+   notch on each edge and round each of its marks on the cut line; also the
+   line out to the pair's badge when that has had to move away. All of it
+   goes down before the cut lines and the edges, which are then drawn over it
+   exactly as they always are. The red stretch between marks that sit apart
+   is there whether the seam is being walked or not, and goes over the light. */
+static void draw_walk_light(App *a, cairo_t *cr, const Callout *c)
+{
+    const PairCheck *pair = pair_check(a, a->walk);
+    for (int i = 0; i < PIECE_COUNT; i++) {
+        Vec at = to_px(a, pattern_pair_notch(&a->pat, a->walk, i));
+        cairo_new_path(cr);
+        cairo_arc(cr, at.x, at.y, WALK_GLOW_PX, 0, 2 * G_PI);
+        set_rgb(cr, WALK_RGB, 0.34);
+        cairo_fill_preserve(cr);
+        set_rgb(cr, WALK_RGB, 1.0);
+        cairo_set_line_width(cr, 2.2);
+        cairo_stroke(cr);
+        if (pair->on_cut && pair->marked[i]) {
+            Vec mark = to_px(a, pair->mark[i]);
+            cairo_arc(cr, mark.x, mark.y, WALK_MARK_PX, 0, 2 * G_PI);
+            set_rgb(cr, WALK_RGB, 0.55);
+            cairo_fill(cr);
+        }
+    }
+    if (c->badge.leader) {
+        set_rgb(cr, c->rgb, 1.0);
+        cairo_set_line_width(cr, 1.6);
+        cairo_set_line_cap(cr, CAIRO_LINE_CAP_BUTT);
+        cairo_move_to(cr, c->badge.from.x, c->badge.from.y);
+        cairo_line_to(cr, c->badge.to.x, c->badge.to.y);
+        cairo_stroke(cr);
+    }
+}
+
+/* The badge saying how the pair the walk is at sits, above everything else. */
+static void draw_walk_badge(App *a, cairo_t *cr, const Callout *c)
+{
+    cairo_new_path(cr);
+    set_rgb(cr, c->rgb, 1.0);
+    PangoLayout *pl = text_layout(a, c->text, 0.9, TRUE);
+    rounded_rect(cr, c->badge.x, c->badge.y, c->badge.w, c->badge.h, c->badge.h / 2.0);
+    cairo_fill(cr);
+    cairo_set_source_rgb(cr, 1, 1, 1);
+    show_text(cr, pl, c->badge.x + 8, c->badge.y + 3);
     g_object_unref(pl);
 }
 
@@ -1840,7 +2538,12 @@ static gboolean on_draw(GtkWidget *widget, cairo_t *cr, gpointer data)
 
     if (a->loaded) {
         Badge badge;
+        Callout callout;
         gboolean matched = match_badge(a, &badge);
+        gboolean walking = walk_callout(a, &callout);
+        if (walking)
+            draw_walk_light(a, cr, &callout);
+        draw_open_stretches(a, cr);
         if (!matched)
             draw_gap(a, cr);
         /* Cut lines go under the edges, which stay as they are: one for the
@@ -1858,21 +2561,301 @@ static gboolean on_draw(GtkWidget *widget, cairo_t *cr, gpointer data)
         for (int i = 0; i < PIECE_COUNT; i++)
             draw_gaps(a, cr, i, TRUE);
         draw_names(a, cr);
-        for (int i = 0; i < PIECE_COUNT; i++)
-            draw_cut_notch(a, cr, i);
+        /* The marks of the notch the edges are matched by go on last. */
+        int pairs = pattern_pairs(&a->pat), match = pattern_match_pair(&a->pat);
+        for (int k = 0; k <= pairs; k++)
+            for (int i = 0; i < PIECE_COUNT && k != match; i++)
+                draw_cut_notch(a, cr, k < pairs ? k : match, i);
         /* Both notch marks go above everything else on the desk, so the edge
            lying on top never hides the other edge's notch. */
         if (matched)
             draw_match_ring(a, cr, &badge);
-        draw_notch(a, cr, 1 - a->selected);
-        draw_notch(a, cr, a->selected);
+        for (int k = 0; k <= pairs; k++) {
+            if (k == match)
+                continue;
+            draw_notch(a, cr, k < pairs ? k : match, 1 - a->selected);
+            draw_notch(a, cr, k < pairs ? k : match, a->selected);
+        }
         if (matched)
             draw_match_badge(a, cr, &badge);
+        if (walking)
+            draw_walk_badge(a, cr, &callout);
     } else {
         draw_empty(a, cr, w, h);
     }
     draw_rulers(a, cr, w, h);
     return FALSE;
+}
+
+/* ---- the seam strip ------------------------------------------------------ */
+
+/* What the strip is headed with: where the walk is, or that it can be walked. */
+static PangoLayout *strip_caption(App *a, int pair, int pairs)
+{
+    char buf[48] = "Seam walk";
+    if (pair >= 0)
+        g_snprintf(buf, sizeof buf, "Pair %d of %d", pair + 1, pairs);
+    return text_layout(a, buf, 0.9, pair >= 0);
+}
+
+/* Lays the seam out along the strip, from its first point on the left to its
+   last on the right, with each notch pair's tick as far along it as the pair
+   is along the seam. Ticks that would fall on top of each other are moved
+   apart, in order, so that each can be told from its neighbours and clicked.
+   The caller frees s->x. */
+static void strip_layout(App *a, Strip *s)
+{
+    int pairs = a->loaded ? pattern_pairs(&a->pat) : 0, tw = 0;
+    memset(s, 0, sizeof *s);
+    /* Room for the widest heading there can be, so the seam does not shift
+       when the walk starts. */
+    for (int walking = 0; walking < 2; walking++) {
+        PangoLayout *pl = strip_caption(a, walking ? pairs - 1 : -1, pairs);
+        pango_layout_get_pixel_size(pl, &tw, NULL);
+        g_object_unref(pl);
+        s->caption_w = fmax(s->caption_w, tw);
+    }
+    s->x0 = 14.0 + s->caption_w + 18.0;
+    s->x1 = fmax(gtk_widget_get_allocated_width(a->strip) - 22.0, s->x0 + 24.0);
+    s->n = pairs;
+    s->x = g_new(double, pairs + 1);
+    for (int k = 0; k < pairs; k++) {
+        double along = 0.0;
+        for (int i = 0; i < PIECE_COUNT; i++)
+            along += pattern_pair_along(&a->pat, k, i) / a->pat.piece[i].len_total / PIECE_COUNT;
+        s->x[k] = s->x0 + CLAMP(along, 0.0, 1.0) * (s->x1 - s->x0);
+    }
+    if (pairs > 1) {
+        double room = fmin(STRIP_TICK_GAP_PX, (s->x1 - s->x0) / (pairs - 1));
+        for (int k = 1; k < pairs; k++)
+            s->x[k] = fmax(s->x[k], s->x[k - 1] + room);
+        if (s->x[pairs - 1] > s->x1) {
+            s->x[pairs - 1] = s->x1;
+            for (int k = pairs - 2; k >= 0; k--)
+                s->x[k] = fmin(s->x[k], s->x[k + 1] - room);
+        }
+    }
+}
+
+/* Which pair's tick is at x on the strip, or -1. */
+static int strip_pick(App *a, double x)
+{
+    if (!a->loaded)
+        return -1;
+    Strip s;
+    strip_layout(a, &s);
+    int hit = -1;
+    double best = STRIP_HIT_PX;
+    for (int k = 0; k < s.n; k++)
+        if (fabs(x - s.x[k]) <= best) {
+            best = fabs(x - s.x[k]);
+            hit = k;
+        }
+    g_free(s.x);
+    return hit;
+}
+
+/* A tick is red while its pair is open, as the count beside the strip has
+   it: the marks do not meet at this allowance, or one is missing. The tick
+   of a pair that meets is plain, in the ink of the seam it stands on. */
+static const double *tick_rgb(PairState state)
+{
+    return state == PAIR_MEETS ? STRIP_INK_RGB : APART_RGB;
+}
+
+static void strip_paint(GtkWidget *widget, cairo_t *cr, gpointer data);
+
+/* The strip is painted to one side and laid down whole. Painted straight
+   onto the window, the edges of its lettering come out a pixel different
+   whenever something level with it in the panel is redrawn in the same
+   frame, as the rows of the notch pair list are at every step of the walk. */
+static gboolean on_strip_draw(GtkWidget *widget, cairo_t *cr, gpointer data)
+{
+    cairo_push_group(cr);
+    cairo_reset_clip(cr);
+    strip_paint(widget, cr, data);
+    cairo_pop_group_to_source(cr);
+    cairo_paint(cr);
+    return FALSE;
+}
+
+static void strip_paint(GtkWidget *widget, cairo_t *cr, gpointer data)
+{
+    App *a = data;
+    double w = gtk_widget_get_allocated_width(widget), h = gtk_widget_get_allocated_height(widget);
+    double y = STRIP_LINE_Y;
+    int tw, th;
+
+    cairo_set_source_rgb(cr, 0.918, 0.902, 0.855);
+    cairo_paint(cr);
+    cairo_set_line_width(cr, 1.0);
+    cairo_set_source_rgba(cr, 0.47, 0.45, 0.40, 0.55);
+    cairo_move_to(cr, 0, 0.5);
+    cairo_line_to(cr, w, 0.5);
+    cairo_stroke(cr);
+
+    Strip s;
+    strip_layout(a, &s);
+    PangoLayout *pl = strip_caption(a, a->loaded ? a->walk : -1, s.n);
+    pango_layout_get_pixel_size(pl, &tw, &th);
+    cairo_set_source_rgba(cr, 0.20, 0.19, 0.17, a->loaded && a->walk >= 0 ? 1.0 : 0.72);
+    show_text(cr, pl, 14.0, (h - th) / 2.0);
+    g_object_unref(pl);
+    if (!a->loaded) {
+        g_free(s.x);
+        return;
+    }
+
+    /* The seam, with a bar across each end like the edges have. */
+    cairo_set_line_cap(cr, CAIRO_LINE_CAP_BUTT);
+    set_rgb(cr, STRIP_INK_RGB, 1.0);
+    cairo_set_line_width(cr, 2.0);
+    cairo_move_to(cr, s.x0, y);
+    cairo_line_to(cr, s.x1, y);
+    cairo_move_to(cr, s.x0, y - 5.0);
+    cairo_line_to(cr, s.x0, y + 5.0);
+    cairo_move_to(cr, s.x1, y - 5.0);
+    cairo_line_to(cr, s.x1, y + 5.0);
+    cairo_stroke(cr);
+
+    /* A tick for each notch pair, in the colour of how its marks sit; the
+       one the walk is at is lit and has the marker over it. */
+    for (int k = 0; k < s.n; k++) {
+        gboolean here = k == a->walk;
+        if (here || k == a->strip_hover) {
+            set_rgb(cr, WALK_RGB, here ? 0.62 : 0.26);
+            rounded_rect(cr, s.x[k] - 7.0, y - 10.0, 14.0, 20.0, 4.0);
+            cairo_fill(cr);
+        }
+        set_rgb(cr, tick_rgb(pair_check(a, k)->state), 1.0);
+        cairo_set_line_width(cr, here ? 3.4 : 2.4);
+        cairo_move_to(cr, s.x[k], y - (here ? 9.0 : 7.0));
+        cairo_line_to(cr, s.x[k], y + (here ? 9.0 : 7.0));
+        cairo_stroke(cr);
+        if (here) {
+            cairo_set_source_rgb(cr, 0.16, 0.15, 0.13);
+            cairo_move_to(cr, s.x[k] - 5.5, 2.5);
+            cairo_line_to(cr, s.x[k] + 5.5, 2.5);
+            cairo_line_to(cr, s.x[k], 10.0);
+            cairo_close_path(cr);
+            cairo_fill(cr);
+        }
+    }
+
+    /* The pairs' numbers under their ticks, the walk's own first, leaving
+       out any that would run into one already written. */
+    double taken_lo = 0.0, taken_hi = -1.0, last_hi = -1e9;
+    for (int pass = 0; pass < 2; pass++)
+        for (int k = 0; k < s.n; k++) {
+            gboolean here = k == a->walk;
+            if (here != (pass == 0))
+                continue;
+            char buf[16];
+            g_snprintf(buf, sizeof buf, "%d", k + 1);
+            pl = text_layout(a, buf, 0.76, here);
+            pango_layout_get_pixel_size(pl, &tw, &th);
+            double lo = s.x[k] - tw / 2.0, hi = lo + tw;
+            if (here) {
+                taken_lo = lo - 3.0;
+                taken_hi = hi + 3.0;
+            }
+            if (here || (lo > last_hi + 3.0 && (hi < taken_lo || lo > taken_hi))) {
+                cairo_set_source_rgba(cr, 0.20, 0.19, 0.17, here ? 1.0 : 0.72);
+                show_text(cr, pl, lo, y + 10.0);
+                if (!here)
+                    last_hi = hi;
+            }
+            g_object_unref(pl);
+        }
+    g_free(s.x);
+}
+
+static void strip_set_hover(App *a, int hit)
+{
+    GdkWindow *win = gtk_widget_get_window(a->strip);
+    if (hit == a->strip_hover)
+        return;
+    a->strip_hover = hit;
+    if (win) {
+        GdkCursor *cursor = hit >= 0 ? gdk_cursor_new_from_name(gdk_window_get_display(win), "pointer") : NULL;
+        gdk_window_set_cursor(win, cursor);
+        g_clear_object(&cursor);
+    }
+    gtk_widget_queue_draw(a->strip);
+    write_report(a);
+}
+
+static gboolean on_strip_motion(GtkWidget *widget, GdkEventMotion *e, gpointer data)
+{
+    App *a = data;
+    (void)widget;
+    strip_set_hover(a, a->drag == DRAG_NONE ? strip_pick(a, e->x) : -1);
+    return TRUE;
+}
+
+/* A pointer that arrives on a tick without having moved across the strip. */
+static gboolean on_strip_enter(GtkWidget *widget, GdkEventCrossing *e, gpointer data)
+{
+    App *a = data;
+    (void)widget;
+    strip_set_hover(a, a->drag == DRAG_NONE ? strip_pick(a, e->x) : -1);
+    return FALSE;
+}
+
+static gboolean on_strip_leave(GtkWidget *widget, GdkEventCrossing *e, gpointer data)
+{
+    (void)widget;
+    (void)e;
+    strip_set_hover(data, -1);
+    return FALSE;
+}
+
+/* Clicking a tick puts the walk at that notch pair, starting it if need be. */
+static gboolean on_strip_press(GtkWidget *widget, GdkEventButton *e, gpointer data)
+{
+    App *a = data;
+    (void)widget;
+    /* The arrow keys step from here on, so the desk has to be listening. */
+    gtk_widget_grab_focus(a->canvas);
+    if (e->type != GDK_BUTTON_PRESS || e->button != GDK_BUTTON_PRIMARY)
+        return TRUE;
+    int hit = strip_pick(a, e->x);
+    if (hit >= 0)
+        walk_go(a, hit);
+    return TRUE;
+}
+
+static gboolean on_strip_tooltip(GtkWidget *widget, gint x, gint y, gboolean keyboard, GtkTooltip *tip,
+                                 gpointer data)
+{
+    App *a = data;
+    (void)y;
+    if (keyboard || !a->loaded)
+        return FALSE;
+    int hit = strip_pick(a, x);
+    if (hit < 0) {
+        gtk_tooltip_set_text(tip, "The seam from its first point to its last, with a tick for each "
+                                  "notch pair. Click a tick to walk the seam from that pair.");
+        return TRUE;
+    }
+    Strip s;
+    strip_layout(a, &s);
+    GdkRectangle area = { (int)(s.x[hit] - STRIP_HIT_PX), 0, (int)(2 * STRIP_HIT_PX),
+                          gtk_widget_get_allocated_height(widget) };
+    g_free(s.x);
+    char *found = tick_tip(a, hit);
+    gtk_tooltip_set_text(tip, found);
+    gtk_tooltip_set_tip_area(tip, &area);
+    g_free(found);
+    return TRUE;
+}
+
+static void on_strip_size_allocate(GtkWidget *widget, GdkRectangle *alloc, gpointer data)
+{
+    (void)widget;
+    (void)alloc;
+    /* The report carries where the ticks are. */
+    write_report(data);
 }
 
 /* ---- pointer and keyboard ------------------------------------------------ */
@@ -2105,6 +3088,42 @@ static gboolean on_key(GtkWidget *widget, GdkEventKey *e, gpointer data)
         end_drag(a, FALSE, -1, -1);
         return TRUE;
     }
+    if (a->loaded && a->walk >= 0 && (plain || shift)) {
+        /* While the seam is being walked the arrow keys step from notch pair
+           to notch pair instead of nudging: the walk leaves the edges alone. */
+        int to = -1;
+        switch (key) {
+        case GDK_KEY_Escape:
+            if (plain)
+                walk_go(a, -1);
+            return TRUE;
+        case GDK_KEY_Left:
+        case GDK_KEY_KP_Left:
+        case GDK_KEY_Up:
+        case GDK_KEY_KP_Up:
+            to = MAX(a->walk - 1, 0);
+            break;
+        case GDK_KEY_Right:
+        case GDK_KEY_KP_Right:
+        case GDK_KEY_Down:
+        case GDK_KEY_KP_Down:
+            to = a->walk + 1;
+            break;
+        case GDK_KEY_Home:
+        case GDK_KEY_KP_Home:
+            to = 0;
+            break;
+        case GDK_KEY_End:
+        case GDK_KEY_KP_End:
+            to = pattern_pairs(&a->pat) - 1;
+            break;
+        }
+        if (to >= 0) {
+            if (plain)
+                walk_go(a, to);
+            return TRUE;
+        }
+    }
     if (plain || shift) {
         double step = shift ? 0.1 : 1.0;
         switch (key) {
@@ -2143,6 +3162,9 @@ static gboolean on_key(GtkWidget *widget, GdkEventKey *e, gpointer data)
         case GDK_KEY_braceleft:
             act_nudge_allowance(a, -step);
             return TRUE;
+        case GDK_KEY_n:
+            walk_to_open(a, shift ? -1 : 1);
+            return TRUE;
         }
     }
     if (plain) {
@@ -2164,6 +3186,10 @@ static gboolean on_key(GtkWidget *widget, GdkEventKey *e, gpointer data)
         case GDK_KEY_r:
             act_reset(a);
             return TRUE;
+        case GDK_KEY_w:
+            if (a->loaded)
+                walk_go(a, a->walk >= 0 ? -1 : 0);
+            return TRUE;
         case GDK_KEY_f:
         case GDK_KEY_0:
         case GDK_KEY_KP_0:
@@ -2183,6 +3209,25 @@ static void on_reset_clicked(GtkButton *b, gpointer data) { (void)b; act_reset(d
 static void on_undo_clicked(GtkButton *b, gpointer data) { (void)b; act_undo(data); }
 static void on_redo_clicked(GtkButton *b, gpointer data) { (void)b; act_redo(data); }
 static void on_open_clicked(GtkButton *b, gpointer data) { (void)b; act_open(data); }
+
+static void on_walk_toggled(GtkToggleButton *b, gpointer data)
+{
+    App *a = data;
+    if (!a->syncing_walk)
+        walk_go(a, gtk_toggle_button_get_active(b) ? 0 : -1);
+}
+
+/* On to the next open pair; back to the one before with Shift held, like the N key. */
+static void on_next_open_clicked(GtkButton *b, gpointer data)
+{
+    App *a = data;
+    GdkModifierType state = 0;
+    (void)b;
+    walk_to_open(a, gtk_get_current_event_state(&state) && (state & GDK_SHIFT_MASK) ? -1 : 1);
+    /* The arrow keys step from here on, so the desk has to be listening. */
+    gtk_widget_grab_focus(a->canvas);
+}
+
 static void on_fit_clicked(GtkButton *b, gpointer data) { (void)b; act_fit(data); }
 static void on_zoom_in_clicked(GtkButton *b, gpointer data) { (void)b; zoom_centre(data, 1.25); }
 static void on_zoom_out_clicked(GtkButton *b, gpointer data) { (void)b; zoom_centre(data, 1 / 1.25); }
@@ -2233,10 +3278,13 @@ static void on_width_entered(GtkEntry *entry, gpointer data)
 static gboolean on_width_focus(GtkWidget *widget, GdkEventFocus *e, gpointer data)
 {
     (void)widget;
-    if (e->in)
+    if (e->in) {
         write_report(data);
-    else
+    } else {
         width_typing_done(data);
+        if (!gtk_widget_in_destruction(((App *)data)->window))
+            schedule_reveal(data);
+    }
     return FALSE;
 }
 
@@ -2267,7 +3315,12 @@ static gboolean on_width_key(GtkWidget *widget, GdkEventKey *e, gpointer data)
 
 static void on_destroy(GtkWidget *widget, gpointer data)
 {
+    App *a = data;
     (void)widget;
+    if (a->reveal_idle) {
+        g_source_remove(a->reveal_idle);
+        a->reveal_idle = 0;
+    }
     flush_save(data);
     gtk_main_quit();
 }
@@ -2327,6 +3380,58 @@ static void section_title(GtkWidget *panel, const char *text, gboolean first)
     gtk_widget_set_margin_top(l, first ? 0 : 18);
     gtk_widget_set_margin_bottom(l, 6);
     gtk_box_pack_start(GTK_BOX(panel), l, FALSE, FALSE, 0);
+}
+
+/* Clicking a pair's row puts the walk at that pair, starting it if need be. */
+static void on_pair_row_activated(GtkListBox *list, GtkListBoxRow *row, gpointer data)
+{
+    App *a = data;
+    (void)list;
+    walk_go(a, gtk_list_box_row_get_index(row));
+    /* The arrow keys step from here on, so the desk has to be listening. */
+    gtk_widget_grab_focus(a->canvas);
+}
+
+static gboolean on_pair_list_tooltip(GtkWidget *widget, gint x, gint y, gboolean keyboard, GtkTooltip *tip,
+                                     gpointer data)
+{
+    App *a = data;
+    (void)x;
+    GtkListBoxRow *row = keyboard ? NULL : gtk_list_box_get_row_at_y(GTK_LIST_BOX(widget), y);
+    if (!row || !a->loaded)
+        return FALSE;
+    int k = gtk_list_box_row_get_index(row);
+    char *found = pair_summary(a, k);
+    char *text = g_strdup_printf("%s. Its notch is %.1f mm along %s and %.1f mm along %s. "
+                                 "Click to walk the seam to this pair.",
+                                 found, pattern_pair_along(&a->pat, k, 0), a->pat.piece[0].name,
+                                 pattern_pair_along(&a->pat, k, 1), a->pat.piece[1].name);
+    GtkAllocation area;
+    gtk_widget_get_allocation(GTK_WIDGET(row), &area);
+    gtk_tooltip_set_text(tip, text);
+    gtk_tooltip_set_tip_area(tip, &area);
+    g_free(text);
+    g_free(found);
+    return TRUE;
+}
+
+/* The report carries where the rows are. */
+static void on_pair_list_moved(GtkWidget *widget, gpointer data)
+{
+    (void)widget;
+    write_report(data);
+}
+
+/* The list, or the panel round it, has been laid out afresh: the row of the
+   pair the walk is at may have moved out of view. While a width is being
+   typed the panel stays put under the box, and follows once typing is done. */
+static void on_pair_list_size_allocate(GtkWidget *widget, GdkRectangle *alloc, gpointer data)
+{
+    App *a = data;
+    (void)alloc;
+    if (a->walk >= 0 && !gtk_widget_has_focus(a->allow_entry))
+        schedule_reveal(a);
+    on_pair_list_moved(widget, data);
 }
 
 static GtkWidget *build_panel(App *a)
@@ -2418,10 +3523,40 @@ static GtkWidget *build_panel(App *a)
     gtk_widget_set_no_show_all(a->allow_note, TRUE);
     gtk_box_pack_start(GTK_BOX(panel), a->allow_note, FALSE, FALSE, 0);
 
+    /* Last in the panel, taking the height that is left, so that nothing
+       above it moves; a long seam's pairs scroll within the list. */
+    section_title(panel, "NOTCH PAIRS", FALSE);
+    a->pair_rows = g_array_new(FALSE, FALSE, sizeof(PairRow));
+    a->pair_list_walk = -1;
+    a->pair_list = gtk_list_box_new();
+    gtk_style_context_add_class(gtk_widget_get_style_context(a->pair_list), "pair-list");
+    gtk_list_box_set_selection_mode(GTK_LIST_BOX(a->pair_list), GTK_SELECTION_NONE);
+    gtk_widget_set_can_focus(a->pair_list, FALSE);
+    gtk_widget_set_has_tooltip(a->pair_list, TRUE);
+    GtkWidget *none = plain_label("\u2013", "dim", 0.0);
+    gtk_widget_show(none);
+    gtk_list_box_set_placeholder(GTK_LIST_BOX(a->pair_list), none);
+    g_signal_connect(a->pair_list, "row-activated", G_CALLBACK(on_pair_row_activated), a);
+    g_signal_connect(a->pair_list, "query-tooltip", G_CALLBACK(on_pair_list_tooltip), a);
+    g_signal_connect(a->pair_list, "size-allocate", G_CALLBACK(on_pair_list_size_allocate), a);
+    a->pair_scroll = gtk_scrolled_window_new(NULL, NULL);
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(a->pair_scroll), GTK_POLICY_NEVER,
+                                   GTK_POLICY_AUTOMATIC);
+    gtk_container_add(GTK_CONTAINER(a->pair_scroll), a->pair_list);
+    g_signal_connect(gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(a->pair_scroll)),
+                     "value-changed", G_CALLBACK(on_pair_list_moved), a);
+    g_signal_connect(a->pair_scroll, "size-allocate", G_CALLBACK(on_pair_list_size_allocate), a);
+    gtk_box_pack_start(GTK_BOX(panel), a->pair_scroll, TRUE, TRUE, 0);
+
     GtkWidget *scroll = gtk_scrolled_window_new(NULL, NULL);
     gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll), GTK_POLICY_NEVER,
                                    GTK_POLICY_AUTOMATIC);
     gtk_container_add(GTK_CONTAINER(scroll), panel);
+    a->panel_box = panel;
+    a->panel_scroll = scroll;
+    g_signal_connect(scroll, "size-allocate", G_CALLBACK(on_pair_list_size_allocate), a);
+    g_signal_connect(gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(scroll)), "value-changed",
+                     G_CALLBACK(on_pair_list_moved), a);
     /* The value labels expand inside the panel; that must not make the panel
        itself compete with the desk for width. */
     gtk_widget_set_hexpand(scroll, FALSE);
@@ -2440,7 +3575,23 @@ static void build_window(App *a)
         ".desk-panel .value { font-feature-settings: \"tnum\"; }"
         ".desk-panel .match-status { font-weight: bold; }"
         ".desk-panel .match-ok { color: #1a7f45; }"
-        ".desk-hint { padding: 6px 12px; opacity: 0.78; }";
+        ".desk-hint { padding: 6px 12px; opacity: 0.78; }"
+        ".pair-list, .pair-list row { background-color: transparent; }"
+        ".pair-list row { padding: 2px 4px; border-radius: 4px; }"
+        ".pair-list row:hover { background-color: rgba(245, 184, 15, 0.22); }"
+        ".pair-list row.walk-here { background-color: rgba(245, 184, 15, 0.5); }"
+        ".pair-list label { font-feature-settings: \"tnum\"; }"
+        ".pair-list .walk-here .pair-num { font-weight: bold; }"
+        ".pair-list .edge0 { color: #1d5fa6; }"
+        ".pair-list .edge1 { color: #cc5117; }"
+        ".pair-list .pair-state.meets { color: #1a7f45; }"
+        ".pair-list .pair-state.apart { color: #c7291a; }"
+        ".pair-list .pair-state.unmarked { color: #66666b; }"
+        /* The seam strip's paper and the line along its top, carried on beside it. */
+        ".seam-open { background-color: #eae6da; border-top: 1px solid #aba79a; padding: 0 12px 0 0; }"
+        ".seam-open .open-count { font-weight: bold; font-feature-settings: \"tnum\"; }"
+        ".seam-open .open-count.some-open { color: #c7291a; }"
+        ".seam-open .open-count.none-open { color: #1a7f45; }";
     GtkCssProvider *provider = gtk_css_provider_new();
     gtk_css_provider_load_from_data(provider, css, -1, NULL);
     gtk_style_context_add_provider_for_screen(gdk_screen_get_default(),
@@ -2449,7 +3600,8 @@ static void build_window(App *a)
     g_object_unref(provider);
 
     a->window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
-    gtk_window_set_default_size(GTK_WINDOW(a->window), 1120, 720);
+    /* Tall enough for the seam strip without taking its height off the desk. */
+    gtk_window_set_default_size(GTK_WINDOW(a->window), 1120, 720 + STRIP_H);
     g_signal_connect(a->window, "destroy", G_CALLBACK(on_destroy), a);
     g_signal_connect(a->window, "key-press-event", G_CALLBACK(on_key), a);
     g_signal_connect(a->window, "configure-event", G_CALLBACK(on_window_placed), a);
@@ -2474,6 +3626,13 @@ static void build_window(App *a)
     a->btn_reset = tool_button(a, bar, "Reset layout",
                                "Lay the edges side by side again, neither turned over (R)",
                                G_CALLBACK(on_reset_clicked));
+    a->btn_walk = gtk_toggle_button_new_with_label("Walk seam");
+    gtk_widget_set_tooltip_text(a->btn_walk,
+                                "Step along the seam from notch pair to notch pair, checking at each "
+                                "whether the two marks meet (W). The arrow keys step, Esc ends the walk");
+    gtk_widget_set_focus_on_click(a->btn_walk, FALSE);
+    g_signal_connect(a->btn_walk, "toggled", G_CALLBACK(on_walk_toggled), a);
+    gtk_box_pack_start(GTK_BOX(bar), a->btn_walk, FALSE, FALSE, 0);
     a->btn_undo = tool_button(a, bar, "Undo", "Undo the last move or change of seam allowance (Ctrl+Z)",
                               G_CALLBACK(on_undo_clicked));
     a->btn_redo = tool_button(a, bar, "Redo", "Redo it (Ctrl+Shift+Z)",
@@ -2509,6 +3668,35 @@ static void build_window(App *a)
     g_signal_connect(a->canvas, "scroll-event", G_CALLBACK(on_scroll), a);
     g_signal_connect(a->canvas, "size-allocate", G_CALLBACK(on_size_allocate), a);
     gtk_box_pack_start(GTK_BOX(left), a->canvas, TRUE, TRUE, 0);
+
+    a->strip = gtk_drawing_area_new();
+    gtk_widget_set_size_request(a->strip, -1, STRIP_H);
+    gtk_widget_set_has_tooltip(a->strip, TRUE);
+    gtk_widget_add_events(a->strip, GDK_BUTTON_PRESS_MASK | GDK_POINTER_MOTION_MASK | GDK_ENTER_NOTIFY_MASK |
+                                        GDK_LEAVE_NOTIFY_MASK);
+    g_signal_connect(a->strip, "draw", G_CALLBACK(on_strip_draw), a);
+    g_signal_connect(a->strip, "button-press-event", G_CALLBACK(on_strip_press), a);
+    g_signal_connect(a->strip, "motion-notify-event", G_CALLBACK(on_strip_motion), a);
+    g_signal_connect(a->strip, "enter-notify-event", G_CALLBACK(on_strip_enter), a);
+    g_signal_connect(a->strip, "leave-notify-event", G_CALLBACK(on_strip_leave), a);
+    g_signal_connect(a->strip, "query-tooltip", G_CALLBACK(on_strip_tooltip), a);
+    g_signal_connect(a->strip, "size-allocate", G_CALLBACK(on_strip_size_allocate), a);
+
+    /* Beside the strip, on the same paper: how many pairs are still open, and
+       the way on to the next of them. */
+    GtkWidget *strip_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+    gtk_box_pack_start(GTK_BOX(left), strip_row, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(strip_row), a->strip, TRUE, TRUE, 0);
+    GtkWidget *open_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
+    gtk_style_context_add_class(gtk_widget_get_style_context(open_box), "seam-open");
+    gtk_box_pack_start(GTK_BOX(strip_row), open_box, FALSE, FALSE, 0);
+    a->open_count = plain_label("", "open-count", 1.0);
+    gtk_box_pack_start(GTK_BOX(open_box), a->open_count, FALSE, FALSE, 0);
+    a->btn_next_open = tool_button(a, open_box, "Next open",
+                                   "Go to the next notch pair that does not meet, passing over those "
+                                   "that do (N). With Shift, back to the one before",
+                                   G_CALLBACK(on_next_open_clicked));
+    gtk_widget_set_valign(a->btn_next_open, GTK_ALIGN_CENTER);
 
     gtk_box_pack_start(GTK_BOX(left), gtk_separator_new(GTK_ORIENTATION_HORIZONTAL), FALSE, FALSE, 0);
     a->hint = plain_label("", "desk-hint", 0.0);
@@ -2562,6 +3750,8 @@ int main(int argc, char **argv)
     a->undo = g_array_new(FALSE, FALSE, sizeof(Layout));
     a->redo = g_array_new(FALSE, FALSE, sizeof(Layout));
     a->hover = -1;
+    a->walk = -1;
+    a->strip_hover = -1;
     a->auto_fit = TRUE;
     a->scale = 6.0;
     build_window(a);

@@ -1353,6 +1353,295 @@ static void test_seam_line(void)
     free(p.piece[1].pts);
 }
 
+/* Works out pair k's check as the desk does: on the seam's one cut line
+   while the pieces lie as one seam, else on each piece's own. */
+static PairCheck check_pair(const Pattern *p, int k)
+{
+    CutLine own[PIECE_COUNT], seam;
+    PairCheck check;
+    bool one = seam_of(p, own, &seam);
+    pattern_pair_check(p, k, own, one ? &seam : NULL, &check);
+    free_seam(own, &seam);
+    return check;
+}
+
+static void test_notch_pairs(void)
+{
+    Pattern p;
+    char *err = NULL;
+
+    /* A pattern that lists no notches has the one pair, the notch its edges
+       are matched by, and the pair functions say what the notch ones do. */
+    if (!pattern_load(fixture_path, &p, &err)) {
+        failures++;
+        fprintf(stderr, "could not load %s: %s\n", fixture_path, err ? err : "?");
+        free(err);
+        return;
+    }
+    CHECK(pattern_pairs(&p) == 1 && pattern_match_pair(&p) == 0);
+    pattern_set_allowance(&p, 10.0);
+    for (int matched = 0; matched < 2; matched++) {
+        if (matched)
+            pattern_match_notches(&p, 1);
+        CutLine own[PIECE_COUNT], seam;
+        bool one = seam_of(&p, own, &seam);
+        CHECK(one == (matched == 1));
+        PairCheck check;
+        pattern_pair_check(&p, 0, own, one ? &seam : NULL, &check);
+        CHECK(check.on_cut && check.marked[0] && check.marked[1]);
+        CHECK(check.state == (matched ? PAIR_MEETS : PAIR_APART));
+        for (int i = 0; i < PIECE_COUNT; i++) {
+            const Piece *pc = &p.piece[i];
+            Vec notch = pattern_pair_notch(&p, 0, i), tick = pattern_pair_tick(&p, 0, i), at, way;
+            CHECK(notch.x == piece_notch(pc).x && notch.y == piece_notch(pc).y);
+            CHECK(tick.x == pattern_notch_tick(&p, i).x && tick.y == pattern_notch_tick(&p, i).y);
+            CHECK(pattern_pair_along(&p, 0, i) == pc->len_before);
+            /* The pair's mark is the notch's mark on the cut line the desk draws. */
+            if (one) {
+                CHECK(pattern_seam_notch(&p, i, &seam, &at, &way));
+            } else {
+                CHECK(pattern_cut_notch(&p, i, &own[i], &at, &way));
+                at = (Vec){ at.x + pc->offset.x, at.y + pc->offset.y };
+            }
+            CHECK(check.mark[i].x == at.x && check.mark[i].y == at.y);
+            CHECK(check.tick[i].x == way.x && check.tick[i].y == way.y);
+        }
+        free_seam(own, &seam);
+    }
+    pattern_free(&p);
+
+    /* The pocket with a notch at each of its three inner points. */
+    if (!pattern_load("fixtures/pocket-notches.json", &p, &err)) {
+        failures++;
+        fprintf(stderr, "could not load fixtures/pocket-notches.json: %s\n", err ? err : "?");
+        free(err);
+        return;
+    }
+    Piece *facing = &p.piece[0], *bag = &p.piece[1];
+    CHECK(pattern_pairs(&p) == 3 && pattern_match_pair(&p) == 1);
+    CHECK(facing->notch == 2 && bag->notch == 2);
+    NEAR(pattern_pair_along(&p, 0, 0), hypot(18, 6), 1e-9);
+    NEAR(pattern_pair_along(&p, 1, 0), facing->len_before, 0.0);
+    NEAR(pattern_pair_along(&p, 2, 1), bag->len_before + hypot(11, 19), 1e-9);
+    NEAR(facing->len_total, 82.64, 0.01); /* the extra notches leave the seam lengths alone */
+    Vec first = pattern_pair_notch(&p, 0, 1), start = piece_point(bag, 1);
+    CHECK(first.x == start.x && first.y == start.y);
+
+    /* Laid out apart, no pair meets; each pair's notches are compared as
+       they lie, since there is no allowance. */
+    for (int k = 0; k < 3; k++) {
+        PairCheck check = check_pair(&p, k);
+        Vec a = pattern_pair_notch(&p, k, 0), b = pattern_pair_notch(&p, k, 1);
+        CHECK(check.state == PAIR_APART && !check.on_cut);
+        NEAR(check.gap, hypot(b.x - a.x, b.y - a.y), 1e-12);
+        CHECK(check.gap > 50.0);
+        CHECK(check.mark[0].x == a.x && check.mark[1].y == b.y);
+    }
+
+    /* Matched at the middle pair: that one meets, and the other two sit as
+       far apart as the two edges' points do from their notches. */
+    Vec home[PIECE_COUNT] = { facing->offset, bag->offset };
+    pattern_match_notches(&p, 1);
+    CHECK(pattern_matched(&p));
+    PairCheck check = check_pair(&p, 1);
+    CHECK(check.state == PAIR_MEETS && check.gap < 1e-9);
+    check = check_pair(&p, 0);
+    CHECK(check.state == PAIR_APART);
+    NEAR(check.gap, hypot(1, 1), 1e-9);
+    check = check_pair(&p, 2);
+    CHECK(check.state == PAIR_APART);
+    NEAR(check.gap, 2.0, 1e-9);
+    /* Checking moves nothing. */
+    CHECK(facing->offset.x == home[0].x && facing->offset.y == home[0].y);
+    CHECK(pattern_matched(&p));
+
+    /* The ticks of every pair take opposite sides of the seam. */
+    for (int k = 0; k < 3; k++) {
+        Vec t0 = pattern_pair_tick(&p, k, 0), t1 = pattern_pair_tick(&p, k, 1);
+        NEAR(hypot(t0.x, t0.y), 1.0, 1e-12);
+        CHECK(dot(t0, t1) < 0.0);
+    }
+
+    /* With a seam allowance the marks are on the cut line: here the seam's
+       one, since the edges lie together. Each mark is one allowance or a
+       little more from its notch, on the cut line, and the gap is the
+       distance between the two. */
+    for (int swapped = 0; swapped < 2; swapped++) {
+        pattern_set_allowance(&p, 10.0);
+        p.allowance_swapped = swapped;
+        CutLine own[PIECE_COUNT], seam;
+        CHECK(seam_of(&p, own, &seam));
+        for (int k = 0; k < 3; k++) {
+            pattern_pair_check(&p, k, own, &seam, &check);
+            CHECK(check.on_cut && check.marked[0] && check.marked[1]);
+            CHECK(check.state == (k == 1 ? PAIR_MEETS : PAIR_APART));
+            NEAR(check.gap, hypot(check.mark[1].x - check.mark[0].x, check.mark[1].y - check.mark[0].y), 1e-12);
+            for (int i = 0; i < PIECE_COUNT; i++) {
+                Vec notch = pattern_pair_notch(&p, k, i);
+                double out = hypot(check.mark[i].x - notch.x, check.mark[i].y - notch.y);
+                CHECK(out > 10.0 - 1e-6 && out < 10.0 + 3.0);
+                NEAR(cut_line_closest(&seam, check.mark[i], NULL, NULL, NULL), 0.0, 1e-6);
+            }
+            /* Carried out the same way, the marks are no further apart than
+               the notches, and the pairs that sit apart still do. */
+            Vec a = pattern_pair_notch(&p, k, 0), b = pattern_pair_notch(&p, k, 1);
+            CHECK(check.gap <= hypot(b.x - a.x, b.y - a.y) + 0.5);
+            CHECK(k == 1 || check.gap > 0.3);
+        }
+        free_seam(own, &seam);
+    }
+    p.allowance_swapped = false;
+
+    /* Apart again, each notch is carried out to its own piece's cut line:
+       an allowance away, or a little more inside a corner. */
+    pattern_default_layout(&p);
+    {
+        CutLine own[PIECE_COUNT], seam;
+        CHECK(!seam_of(&p, own, &seam));
+        for (int k = 0; k < 3; k++) {
+            pattern_pair_check(&p, k, own, NULL, &check);
+            CHECK(check.state == PAIR_APART && check.on_cut);
+            for (int i = 0; i < PIECE_COUNT; i++) {
+                const Piece *pc = &p.piece[i];
+                Vec notch = pattern_pair_notch(&p, k, i);
+                Vec local = { check.mark[i].x - pc->offset.x, check.mark[i].y - pc->offset.y };
+                double out = hypot(check.mark[i].x - notch.x, check.mark[i].y - notch.y);
+                CHECK(out > 10.0 - 1e-6 && out < 10.0 + 1.0);
+                NEAR(cut_line_closest(&own[i], local, NULL, NULL, NULL), 0.0, 1e-6);
+            }
+        }
+        free_seam(own, &seam);
+    }
+
+    /* An allowance too wide for the cut line to pass a notch leaves the pair
+       with no mark to check there, and says which piece's is missing. */
+    pattern_set_allowance(&p, 140.0);
+    check = check_pair(&p, 0);
+    CHECK(check.state == PAIR_UNMARKED && check.on_cut && !check.marked[0] && !check.marked[1]);
+    pattern_free(&p);
+
+    if (parse_or_fail("{\"pieces\":["
+                      "{\"edge\":[[0,0],[0,30],[10,30],[10,0]],\"notch_vertex\":1,\"notches\":[1,2]},"
+                      "{\"edge\":[[0,0],[30,0],[60,0]],\"notch_vertex\":1,\"notches\":[2]}]}",
+                      &p)) {
+        pattern_set_allowance(&p, 8.0);
+        p.allowance_swapped = true;
+        check = check_pair(&p, 0);
+        CHECK(check.state == PAIR_UNMARKED && !check.marked[0] && check.marked[1]);
+        pattern_free(&p);
+    }
+
+    /* Notches may be listed in any order, with or without the one the edges
+       are matched by, and may sit at the ends of the edge. */
+    if (parse_or_fail("{\"pieces\":["
+                      "{\"edge\":[[0,0],[10,0],[20,0],[30,0]],\"notch_vertex\":2,\"notches\":[3,0]},"
+                      "{\"edge\":[[0,5],[10,5],[20,5],[30,5]],\"notch_vertex\":1,\"notches\":[3,1,0]}]}",
+                      &p)) {
+        CHECK(pattern_pairs(&p) == 3 && pattern_match_pair(&p) == 1);
+        CHECK(p.piece[0].notches == 3 && p.piece[0].notch_list[0].at == 0 &&
+              p.piece[0].notch_list[1].at == 2 && p.piece[0].notch_list[2].at == 3);
+        NEAR(pattern_pair_along(&p, 0, 0), 0.0, 0.0);
+        NEAR(pattern_pair_along(&p, 1, 0), 20.0, 1e-12);
+        NEAR(pattern_pair_along(&p, 1, 1), 10.0, 1e-12);
+        NEAR(pattern_pair_along(&p, 2, 1), 30.0, 1e-12);
+        /* Matched at the middle pair, the bag is 10 mm short of the facing
+           before it and 10 mm long after it. */
+        pattern_match_notches(&p, 1);
+        NEAR(check_pair(&p, 0).gap, 10.0, 1e-9);
+        CHECK(check_pair(&p, 1).state == PAIR_MEETS);
+        NEAR(check_pair(&p, 2).gap, 10.0, 1e-9);
+        pattern_set_allowance(&p, 6.0);
+        check = check_pair(&p, 2);
+        CHECK(check.state == PAIR_APART && check.on_cut);
+        NEAR(check.gap, 10.0, 1e-6);
+        pattern_free(&p);
+    }
+
+    /* Notches at the ends of a seam whose edges differ in length: matched at
+       the middle pair the edges start together, and one runs 3 mm past the
+       other at the far end. The two end notches there sit 3 mm apart on the
+       cut line, whichever side it is on and whichever edge is longer. */
+    for (int longer = 0; longer < 2; longer++)
+        for (int swapped = 0; swapped < 2; swapped++) {
+            const char *json = longer
+                ? "{\"pieces\":["
+                  "{\"edge\":[[0,0],[10,0],[20,0],[33,0]],\"notch_vertex\":1,\"notches\":[0,1,3]},"
+                  "{\"edge\":[[0,0],[10,0],[20,0],[30,0]],\"notch_vertex\":1,\"notches\":[0,1,3]}]}"
+                : "{\"pieces\":["
+                  "{\"edge\":[[0,0],[10,0],[20,0],[30,0]],\"notch_vertex\":1,\"notches\":[0,1,3]},"
+                  "{\"edge\":[[0,0],[10,0],[20,0],[33,0]],\"notch_vertex\":1,\"notches\":[0,1,3]}]}";
+            if (!parse_or_fail(json, &p))
+                continue;
+            pattern_match_notches(&p, 1);
+            pattern_set_allowance(&p, 10.0);
+            p.allowance_swapped = swapped;
+            CutLine own[PIECE_COUNT], seam;
+            CHECK(seam_of(&p, own, &seam));
+            free_seam(own, &seam);
+            CHECK(check_pair(&p, 0).state == PAIR_MEETS);
+            CHECK(check_pair(&p, 1).state == PAIR_MEETS);
+            check = check_pair(&p, 2);
+            CHECK(check.state == PAIR_APART && check.marked[0] && check.marked[1]);
+            NEAR(check.gap, 3.0, 1e-6);
+            pattern_free(&p);
+        }
+
+    /* Two quarter circles of slightly different radius, matched at the notch
+       half way round, with a notch at each end too. The seam's one cut line
+       stops short of where the longer edge's ends are carried out to. Those
+       ends are 2.3 mm from the shorter edge's, and their marks are found
+       about that far apart: the end of the seam's cut line does not stand in
+       for both marks, as if they met there. */
+    for (int outer = 0; outer < 2; outer++) {
+        char json[4096];
+        int len = snprintf(json, sizeof json, "{\"pieces\":[");
+        for (int i = 0; i < PIECE_COUNT; i++) {
+            double radius = i == outer ? 203.0 : 200.0;
+            int steps = i ? 16 : 8;
+            len += snprintf(json + len, sizeof json - (size_t)len, "%s{\"edge\":[", i ? "," : "");
+            for (int k = 0; k <= steps; k++)
+                len += snprintf(json + len, sizeof json - (size_t)len, "%s[%.6f,%.6f]", k ? "," : "",
+                                radius * cos(acos(0.0) * k / steps), radius * sin(acos(0.0) * k / steps));
+            len += snprintf(json + len, sizeof json - (size_t)len,
+                            "],\"notch_vertex\":%d,\"notches\":[0,%d,%d]}", steps / 2, steps / 2, steps);
+        }
+        snprintf(json + len, sizeof json - (size_t)len, "]}");
+        if (!parse_or_fail(json, &p))
+            continue;
+        pattern_match_notches(&p, 1);
+        for (int w = 0; w < 6; w++) {
+            static const double widths[] = { 5.0, 10.0, 20.0 };
+            pattern_set_allowance(&p, widths[w / 2]);
+            p.allowance_swapped = w % 2;
+            CutLine own[PIECE_COUNT], seam;
+            CHECK(seam_of(&p, own, &seam));
+            free_seam(own, &seam);
+            CHECK(check_pair(&p, 1).state == PAIR_MEETS);
+            for (int k = 0; k < 3; k += 2) {
+                Vec a = pattern_pair_notch(&p, k, 0), b = pattern_pair_notch(&p, k, 1);
+                NEAR(hypot(b.x - a.x, b.y - a.y), 2.3, 0.05);
+                check = check_pair(&p, k);
+                CHECK(check.state == PAIR_APART && check.marked[0] && check.marked[1]);
+                CHECK(check.gap > 1.5 && check.gap < 3.1);
+            }
+        }
+        pattern_free(&p);
+    }
+
+    /* A piece put together by hand has just the notch it is matched by. */
+    if (curve_pattern(&p, 40, 0.0)) {
+        CHECK(pattern_pairs(&p) == 1 && pattern_match_pair(&p) == 0);
+        CHECK(pattern_pair_along(&p, 0, 1) == p.piece[1].len_before);
+        check = check_pair(&p, 0);
+        CHECK(check.state == PAIR_MEETS && !check.on_cut);
+        pattern_set_allowance(&p, 10.0);
+        check = check_pair(&p, 0);
+        CHECK(check.state == PAIR_MEETS && check.on_cut);
+    }
+    free(p.piece[0].pts);
+    free(p.piece[1].pts);
+}
+
 static void test_rejections(void)
 {
     expect_rejected("{", "not valid JSON");
@@ -1382,6 +1671,21 @@ static void test_rejections(void)
                     "too far out");
     expect_rejected("{\"pieces\":[" GOOD ",{\"name\":5,\"edge\":[[0,0],[1,1]],\"notch_vertex\":0}]}",
                     "name must be a string");
+#define EDGE "\"edge\":[[0,0],[1,1],[2,1]],\"notch_vertex\":1"
+    expect_rejected("{\"pieces\":[" GOOD ",{" EDGE ",\"notches\":1}]}", "notches must be a list");
+    expect_rejected("{\"pieces\":[" GOOD ",{" EDGE ",\"notches\":[1,\"2\"]}]}",
+                    "pieces[1].notches[1] must be a whole number");
+    expect_rejected("{\"pieces\":[" GOOD ",{" EDGE ",\"notches\":[0.5]}]}", "whole number");
+    expect_rejected("{\"pieces\":[" GOOD ",{" EDGE ",\"notches\":[1,3]}]}",
+                    "pieces[1].notches[1] is 3 but the edge has points 0 to 2");
+    expect_rejected("{\"pieces\":[" GOOD ",{" EDGE ",\"notches\":[-1]}]}", "points 0 to 2");
+    expect_rejected("{\"pieces\":[" GOOD ",{" EDGE ",\"notches\":[2,1,2]}]}", "lists point 2 twice");
+    /* Notches pair up in order, so the edges need as many as each other... */
+    expect_rejected("{\"pieces\":[" GOOD ",{" EDGE ",\"notches\":[0,1]}]}", "1 and 2 notches");
+    /* ...and have to be matched by the same one of them. */
+    expect_rejected("{\"pieces\":[{" EDGE ",\"notches\":[0,1]},{" EDGE ",\"notches\":[1,2]}]}",
+                    "notch 2 along pieces[0] but notch 1 along pieces[1]");
+#undef EDGE
 #undef GOOD
 
     Pattern p;
@@ -1403,6 +1707,7 @@ int main(int argc, char **argv)
     test_gaps();
     test_cut_notches();
     test_seam_line();
+    test_notch_pairs();
     test_rejections();
     if (failures) {
         fprintf(stderr, "%d check(s) failed\n", failures);

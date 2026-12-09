@@ -36,6 +36,7 @@ void pattern_free(Pattern *p)
     for (int i = 0; i < PIECE_COUNT; i++) {
         free(p->piece[i].name);
         free(p->piece[i].pts);
+        free(p->piece[i].notch_list);
     }
     memset(p, 0, sizeof *p);
 }
@@ -66,14 +67,67 @@ static bool unit_scale(const JVal *units, double *scale, char **err)
 static void measure(Piece *pc)
 {
     double before = 0.0, total = 0.0;
+    int next = 0;
+    while (next < pc->notches && pc->notch_list[next].at == 0)
+        pc->notch_list[next++].along = 0.0;
     for (int i = 1; i < pc->n; i++) {
         total += dist(pc->pts[i - 1], pc->pts[i]);
         if (i == pc->notch)
             before = total;
+        while (next < pc->notches && pc->notch_list[next].at == i)
+            pc->notch_list[next++].along = total;
     }
     pc->len_total = total;
     pc->len_before = before;
     pc->len_after = total - before;
+}
+
+static int by_point(const void *a, const void *b)
+{
+    return ((const Notch *)a)->at - ((const Notch *)b)->at;
+}
+
+/* Fills in the piece's notches from its "notches" list, if it has one, and
+   the notch the edges are matched by, in order along the edge. */
+static bool parse_notches(const JVal *list, int index, Piece *pc, char **err)
+{
+    if (list && list->type != J_ARR) {
+        set_err(err, "pieces[%d].notches must be a list of whole numbers (the indexes of the notch points)",
+                index);
+        return false;
+    }
+    int listed = list ? list->count : 0, count = 0;
+    bool has_match = false;
+    pc->notch_list = calloc((size_t)listed + 1, sizeof *pc->notch_list);
+    if (!pc->notch_list) {
+        set_err(err, "out of memory");
+        return false;
+    }
+    for (int k = 0; k < listed; k++) {
+        const JVal *v = list->items[k];
+        if (v->type != J_NUM || v->num != floor(v->num)) {
+            set_err(err, "pieces[%d].notches[%d] must be a whole number (the index of a notch point)",
+                    index, k);
+            return false;
+        }
+        if (v->num < 0 || v->num >= pc->n) {
+            set_err(err, "pieces[%d].notches[%d] is %.0f but the edge has points 0 to %d", index, k,
+                    v->num, pc->n - 1);
+            return false;
+        }
+        pc->notch_list[count++].at = (int)v->num;
+        has_match = has_match || (int)v->num == pc->notch;
+    }
+    if (!has_match)
+        pc->notch_list[count++].at = pc->notch;
+    qsort(pc->notch_list, (size_t)count, sizeof *pc->notch_list, by_point);
+    for (int k = 1; k < count; k++)
+        if (pc->notch_list[k].at == pc->notch_list[k - 1].at) {
+            set_err(err, "pieces[%d].notches lists point %d twice", index, pc->notch_list[k].at);
+            return false;
+        }
+    pc->notches = count;
+    return true;
 }
 
 static bool parse_piece(const JVal *jp, int index, double scale, Piece *pc, char **err)
@@ -126,6 +180,8 @@ static bool parse_piece(const JVal *jp, int index, double scale, Piece *pc, char
             return false;
         }
     }
+    if (!parse_notches(json_get(jp, "notches"), index, pc, err))
+        return false;
     measure(pc);
     if (!(pc->len_total > 0.0)) {
         set_err(err, "pieces[%d].edge has no length (all its points coincide)", index);
@@ -173,6 +229,29 @@ bool pattern_parse(const char *json_text, Pattern *out, char **err)
             ok = parse_piece(pieces->items[i], i, scale, &out->piece[i], err);
     }
     json_free(root);
+
+    if (ok) {
+        /* The notches pair up in order, so both edges need as many, and the
+           notch they are matched by has to be the same one of them on both. */
+        int which[PIECE_COUNT] = { 0, 0 };
+        for (int i = 0; i < PIECE_COUNT; i++)
+            while (out->piece[i].notch_list[which[i]].at != out->piece[i].notch)
+                which[i]++;
+        if (out->piece[0].notches != out->piece[1].notches) {
+            set_err(err,
+                    "the edges have %d and %d notches; notches pair up in order along the seam, "
+                    "so both edges need the same number",
+                    out->piece[0].notches, out->piece[1].notches);
+            ok = false;
+        } else if (which[0] != which[1]) {
+            set_err(err,
+                    "notch_vertex is notch %d along pieces[0] but notch %d along pieces[1]; "
+                    "it has to be the same notch pair on both edges",
+                    which[0] + 1, which[1] + 1);
+            ok = false;
+        }
+        out->match_pair = which[0];
+    }
 
     if (!ok) {
         pattern_free(out);
@@ -320,23 +399,77 @@ static Vec tangent_at(const Piece *pc, int i)
     return (Vec){ dx / len, dy / len };
 }
 
-Vec piece_notch_normal(const Piece *pc)
+/* Unit normal of the edge at point `at` (tangent turned a quarter turn). */
+static Vec normal_at(const Piece *pc, int at)
 {
-    Vec t = tangent_at(pc, pc->notch);
+    Vec t = tangent_at(pc, at);
     return (Vec){ -t.y, t.x };
 }
 
-Vec pattern_notch_tick(const Pattern *p, int i)
+Vec piece_notch_normal(const Piece *pc)
 {
-    Vec first = piece_notch_normal(&p->piece[0]);
+    return normal_at(pc, pc->notch);
+}
+
+/* Unit direction of piece i's notch tick, for the two notches at edge points
+   `at` of their pieces. */
+static Vec tick_at(const Pattern *p, int i, const int at[PIECE_COUNT])
+{
+    Vec first = normal_at(&p->piece[0], at[0]);
     if (i == 0)
         return first;
     /* The second tick takes whichever side of its own edge points away from
        the first tick. */
-    Vec n = piece_notch_normal(&p->piece[1]);
+    Vec n = normal_at(&p->piece[1], at[1]);
     if (n.x * first.x + n.y * first.y >= 0.0)
         return (Vec){ -n.x, -n.y };
     return n;
+}
+
+Vec pattern_notch_tick(const Pattern *p, int i)
+{
+    const int at[PIECE_COUNT] = { p->piece[0].notch, p->piece[1].notch };
+    return tick_at(p, i, at);
+}
+
+/* The edge point carrying the piece's k-th notch, and how far along the edge
+   it is. A piece put together by hand has only the notch it is matched by. */
+static int notch_point(const Piece *pc, int k)
+{
+    return pc->notches > 0 ? pc->notch_list[k].at : pc->notch;
+}
+
+static double notch_along(const Piece *pc, int k)
+{
+    return pc->notches > 0 ? pc->notch_list[k].along : pc->len_before;
+}
+
+int pattern_pairs(const Pattern *p)
+{
+    int a = p->piece[0].notches > 0 ? p->piece[0].notches : 1;
+    int b = p->piece[1].notches > 0 ? p->piece[1].notches : 1;
+    return a < b ? a : b;
+}
+
+int pattern_match_pair(const Pattern *p)
+{
+    return p->match_pair;
+}
+
+Vec pattern_pair_notch(const Pattern *p, int k, int i)
+{
+    return piece_point(&p->piece[i], notch_point(&p->piece[i], k));
+}
+
+double pattern_pair_along(const Pattern *p, int k, int i)
+{
+    return notch_along(&p->piece[i], k);
+}
+
+Vec pattern_pair_tick(const Pattern *p, int k, int i)
+{
+    const int at[PIECE_COUNT] = { notch_point(&p->piece[0], k), notch_point(&p->piece[1], k) };
+    return tick_at(p, i, at);
 }
 
 Vec piece_end_direction(const Piece *pc, int end)
@@ -1364,12 +1497,13 @@ done:
     return ok;
 }
 
-/* Unit direction in which piece i's notch is carried out to its cut line. */
-static Vec carry_direction(const Pattern *p, int i)
+/* Unit direction in which piece i's notch is carried out to its cut line,
+   for the pair of notches at edge points `notch` of their pieces. */
+static Vec carry_direction(const Pattern *p, int i, const int notch[PIECE_COUNT])
 {
     Vec n[PIECE_COUNT];
     for (int k = 0; k < PIECE_COUNT; k++) {
-        Vec normal = piece_notch_normal(&p->piece[k]);
+        Vec normal = normal_at(&p->piece[k], notch[k]);
         int side = pattern_cut_side(p, k);
         n[k] = (Vec){ normal.x * side, normal.y * side };
     }
@@ -1382,13 +1516,14 @@ static Vec carry_direction(const Pattern *p, int i)
 }
 
 /* Carries piece i's notch, at `from` in the cut line's own coordinates, out
-   to the cut line `c`, which is known to pass the notch. `limit` is the
+   to the cut line `c`, which is known to pass the notch. `notch` gives the
+   edge points of the notch and of the one it pairs with. `limit` is the
    furthest the line may be from the notch for its nearest point to do when
-   the way out misses it. */
-static bool carry_out(const Pattern *p, int i, const CutLine *c, Vec from, double limit, Vec *at,
-                      Vec *tick)
+   the way out misses it; *slipped, if asked for, says that it did. */
+static bool carry_out(const Pattern *p, int i, const CutLine *c, const int notch[PIECE_COUNT],
+                      Vec from, double limit, Vec *at, Vec *tick, bool *slipped)
 {
-    Vec dir = carry_direction(p, i);
+    Vec dir = carry_direction(p, i, notch);
 
     /* The first place the cut line crosses the way out from the notch. */
     double reach = -1.0;
@@ -1406,6 +1541,8 @@ static bool carry_out(const Pattern *p, int i, const CutLine *c, Vec from, doubl
             if (t > 0.0 && s >= -slack && s <= 1.0 + slack && (reach < 0.0 || t < reach))
                 reach = t;
         }
+    if (slipped)
+        *slipped = reach < 0.0;
     if (reach >= 0.0) {
         *at = (Vec){ from.x + reach * dir.x, from.y + reach * dir.y };
     } else {
@@ -1416,37 +1553,103 @@ static bool carry_out(const Pattern *p, int i, const CutLine *c, Vec from, doubl
         if (away < 0.0 || away > limit)
             return false;
     }
-    Vec seam_tick = pattern_notch_tick(p, i);
+    Vec seam_tick = tick_at(p, i, notch);
     double sign = seam_tick.x * dir.x + seam_tick.y * dir.y >= 0.0 ? 1.0 : -1.0;
     *tick = (Vec){ dir.x * sign, dir.y * sign };
     return true;
 }
 
-bool pattern_cut_notch(const Pattern *p, int i, const CutLine *c, Vec *at, Vec *tick)
+/* pattern_cut_notch for the notch at edge point notch[i], `along` the edge,
+   which pairs with the other piece's notch at notch[1 - i]. */
+static bool cut_notch_at(const Pattern *p, int i, const CutLine *c, const int notch[PIECE_COUNT],
+                         double along, Vec *at, Vec *tick)
 {
     const Piece *pc = &p->piece[i];
-    double notch = pc->len_before;
     /* A notch in a stretch of edge with no cut line beside it has nowhere to
        be carried out to. */
     for (int g = 0; g < c->gaps; g++)
-        if ((notch > c->gap[g].from || c->gap[g].from <= 0.0) &&
-            (notch < c->gap[g].to || c->gap[g].to >= pc->len_total))
+        if ((along > c->gap[g].from || c->gap[g].from <= 0.0) &&
+            (along < c->gap[g].to || c->gap[g].to >= pc->len_total))
             return false;
-    /* Turning a piece over leaves its notch where it is. */
-    return c->n > 0 && carry_out(p, i, c, pc->pts[pc->notch], p->allowance * 1.02, at, tick);
+    return c->n > 0 &&
+           carry_out(p, i, c, notch, local_point(pc, notch[i]), p->allowance * 1.02, at, tick, NULL);
+}
+
+/* pattern_seam_notch for the pair of notches at edge points `notch`, the
+   first piece's being `along` its edge. *slipped, if asked for, says the way
+   out from the notch missed the line, so that the mark is the line's nearest
+   point instead. */
+static bool seam_notch_at(const Pattern *p, int i, const CutLine *seam, const int notch[PIECE_COUNT],
+                          double along, Vec *at, Vec *tick, bool *slipped)
+{
+    /* The seam's cut line has to come past the notch. */
+    bool beside = false;
+    for (int r = 0; r < seam->runs && !beside; r++)
+        for (int k = seam->run_start[r] + 1; k < seam->run_start[r + 1] && !beside; k++)
+            beside = fmin(seam->beside[k - 1], seam->beside[k]) <= along + 1e-6 &&
+                     fmax(seam->beside[k - 1], seam->beside[k]) >= along - 1e-6;
+    return beside && carry_out(p, i, seam, notch, piece_point(&p->piece[i], notch[i]),
+                               p->allowance * 1.02 + seam_tolerance(p), at, tick, slipped);
+}
+
+bool pattern_cut_notch(const Pattern *p, int i, const CutLine *c, Vec *at, Vec *tick)
+{
+    const int notch[PIECE_COUNT] = { p->piece[0].notch, p->piece[1].notch };
+    return cut_notch_at(p, i, c, notch, p->piece[i].len_before, at, tick);
 }
 
 bool pattern_seam_notch(const Pattern *p, int i, const CutLine *seam, Vec *at, Vec *tick)
 {
-    /* The seam's cut line has to come past the notch. */
-    double notch = p->piece[0].len_before;
-    bool beside = false;
-    for (int r = 0; r < seam->runs && !beside; r++)
-        for (int k = seam->run_start[r] + 1; k < seam->run_start[r + 1] && !beside; k++)
-            beside = fmin(seam->beside[k - 1], seam->beside[k]) <= notch + 1e-6 &&
-                     fmax(seam->beside[k - 1], seam->beside[k]) >= notch - 1e-6;
-    return beside && carry_out(p, i, seam, piece_notch(&p->piece[i]),
-                               p->allowance * 1.02 + seam_tolerance(p), at, tick);
+    const int notch[PIECE_COUNT] = { p->piece[0].notch, p->piece[1].notch };
+    return seam_notch_at(p, i, seam, notch, p->piece[0].len_before, at, tick, NULL);
+}
+
+void pattern_pair_check(const Pattern *p, int k, const CutLine line[PIECE_COUNT], const CutLine *seam,
+                        PairCheck *out)
+{
+    const int notch[PIECE_COUNT] = { notch_point(&p->piece[0], k), notch_point(&p->piece[1], k) };
+    memset(out, 0, sizeof *out);
+    out->on_cut = p->allowance > 0.0;
+    bool together = dist(piece_point(&p->piece[0], notch[0]), piece_point(&p->piece[1], notch[1])) <
+                    MATCH_EPS_MM;
+    for (int i = 0; i < PIECE_COUNT; i++) {
+        const Piece *pc = &p->piece[i];
+        bool own = !seam, slipped = false;
+        if (!out->on_cut) {
+            out->marked[i] = true;
+            out->mark[i] = piece_point(pc, notch[i]);
+            out->tick[i] = tick_at(p, i, notch);
+            continue;
+        }
+        if (seam) {
+            out->marked[i] = seam_notch_at(p, i, seam, notch, notch_along(&p->piece[0], k),
+                                           &out->mark[i], &out->tick[i], &slipped);
+            /* The seam's cut line can stop short of a notch, as it does at
+               an end where one edge runs on past the other. Its end would
+               then stand in for the notch's mark, and for the other notch's
+               too, as if the two met there. A notch the line does not come
+               past, or passes only with an end that is not square off the
+               notch, is carried out to its own piece's cut line instead.
+               Two notches on one spot go out together, so need none of this. */
+            if (!together && !out->marked[i]) {
+                own = true;
+            } else if (!together && slipped) {
+                Vec from = piece_point(pc, notch[i]), t = tangent_at(pc, notch[i]);
+                own = fabs((out->mark[i].x - from.x) * t.x + (out->mark[i].y - from.y) * t.y) >
+                      0.02 * p->allowance;
+            }
+        }
+        if (own) {
+            Vec at = { 0.0, 0.0 };
+            out->marked[i] = cut_notch_at(p, i, &line[i], notch, notch_along(pc, k), &at, &out->tick[i]);
+            out->mark[i] = (Vec){ at.x + pc->offset.x, at.y + pc->offset.y };
+        }
+    }
+    out->state = PAIR_UNMARKED;
+    if (out->marked[0] && out->marked[1]) {
+        out->gap = dist(out->mark[0], out->mark[1]);
+        out->state = out->gap < MATCH_EPS_MM ? PAIR_MEETS : PAIR_APART;
+    }
 }
 
 double cut_line_length(const CutLine *c)

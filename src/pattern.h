@@ -14,11 +14,22 @@ typedef struct {
     double x, y;
 } Vec;
 
+/* A notch on an edge: the edge point that carries it, and how far along the
+   edge from its first point that is. */
+typedef struct {
+    int at;
+    double along;
+} Notch;
+
 typedef struct {
     char *name;
     int n;       /* number of edge points */
     Vec *pts;    /* edge points relative to the piece, y grows downwards */
-    int notch;   /* index into pts */
+    int notch;   /* index into pts: the notch the two edges are matched by */
+    /* Every notch on the edge, that one included, in order along it. Left
+       empty in a piece put together by hand, which then has just `notch`. */
+    int notches;
+    Notch *notch_list;
     Vec offset;  /* where the piece sits on the desk */
     bool flipped; /* turned over: mirrored left to right about its notch */
     double len_total;
@@ -32,6 +43,8 @@ typedef struct {
        0 means none. It never alters the edges themselves. */
     double allowance;
     bool allowance_swapped; /* cut lines on the other side of the seam */
+    /* Which notch pair, counting along the seam from 0, the edges are matched by. */
+    int match_pair;
 } Pattern;
 
 /* A stretch of an edge, as distances along it in mm from its first point. */
@@ -103,6 +116,17 @@ void pattern_match_notches(Pattern *p, int moving);
    other piece's notch. */
 void pattern_flip(Pattern *p, int moving);
 
+/* Notch pairs: the notches of the two edges pair up in order along the seam,
+   the first on one edge with the first on the other. The pair the edges are
+   matched by is pattern_match_pair; the functions above are about that one. */
+int pattern_pairs(const Pattern *p);
+int pattern_match_pair(const Pattern *p);
+/* Desk position of piece i's notch of pair k, and how far along its edge it is. */
+Vec pattern_pair_notch(const Pattern *p, int k, int i);
+double pattern_pair_along(const Pattern *p, int k, int i);
+/* pattern_notch_tick for pair k. */
+Vec pattern_pair_tick(const Pattern *p, int k, int i);
+
 /* Sets the seam allowance, kept within 0 to MAX_ALLOWANCE_MM. */
 void pattern_set_allowance(Pattern *p, double mm);
 /* Which side of piece i's edge its cut line takes: +1 for the side
@@ -141,6 +165,32 @@ bool pattern_seam_cut_line(const Pattern *p, const CutLine line[PIECE_COUNT], Cu
 /* pattern_cut_notch for the seam's cut line: where piece i's notch is carried
    out to it, as a desk position, and which way its mark is drawn. */
 bool pattern_seam_notch(const Pattern *p, int i, const CutLine *seam, Vec *at, Vec *tick);
+/* How the two marks of a notch pair sit, as the pieces lie on the desk. With
+   a seam allowance the marks are the pair's notches carried out to the cut
+   line, where they are snipped; with none they are the notches themselves. */
+typedef enum {
+    PAIR_MEETS,   /* the two marks are on one spot (closer than MATCH_EPS_MM) */
+    PAIR_APART,
+    PAIR_UNMARKED /* a notch has no cut line beside it to be carried out to */
+} PairState;
+
+typedef struct {
+    PairState state;
+    bool on_cut;              /* the marks are on the cut line, not on the edges */
+    bool marked[PIECE_COUNT]; /* whether each piece's notch has a mark */
+    Vec mark[PIECE_COUNT];    /* desk positions of the marks */
+    Vec tick[PIECE_COUNT];    /* unit direction each mark is drawn in */
+    double gap;               /* how far apart the marks are, when both are there */
+} PairCheck;
+
+/* Checks pair k. `line` holds the two pieces' own cut lines and `seam` the
+   seam's one cut line while the pieces lie as one seam, else NULL: the marks
+   are taken on whichever the desk draws. Where the seam's cut line stops
+   short of a notch, as at an end where that notch's edge runs on past the
+   other, the notch is carried out to its own piece's cut line instead. */
+void pattern_pair_check(const Pattern *p, int k, const CutLine line[PIECE_COUNT], const CutLine *seam,
+                        PairCheck *out);
+
 /* Total length of the cut line's runs. */
 double cut_line_length(const CutLine *c);
 /* The cut line's point closest to `p` (in the line's own coordinates) and its

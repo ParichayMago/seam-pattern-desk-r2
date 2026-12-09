@@ -13,8 +13,12 @@ notches are matched, with any stretch of seam the cut line cannot run beside
 marked on the desk and listed in the panel, that the two cut lines are drawn
 as one across the seam while the notches are matched and as two again once the
 edges part, and that the "Notches matched" badge covers no cut line on either
-side of the seam. Run with `make gui-test`.
+side of the seam, and that the seam can be walked from notch pair to notch
+pair with the arrow keys or by clicking the ticks of the seam strip, which
+lights the pair on both edges and says how far apart its marks sit, without
+moving the edges or the cut lines. Run with `make gui-test`.
 """
+import json
 import os
 import shutil
 import subprocess
@@ -30,7 +34,8 @@ EDGE_COLOURS = ((29, 95, 166), (204, 81, 23))
 SEAM_COLOUR = (33, 38, 51)  # the seam's one cut line (SEAM_RGB in src/main.c)
 FIXTURE = os.path.join(ROOT, "fixtures", "pocket.json")
 MIRRORED = os.path.join(ROOT, "fixtures", "pocket-mirrored.json")  # bag drawn the other way round
-DEADLINE = time.monotonic() + 240  # hard stop for the whole run
+NOTCHED = os.path.join(ROOT, "fixtures", "pocket-notches.json")  # the pocket with three notch pairs
+DEADLINE = time.monotonic() + 420  # hard stop for the whole run
 
 
 class Failure(Exception):
@@ -144,7 +149,9 @@ class Desk:
         """Walks a line across the screen in 2 px steps and counts, at each
         step, the pixels within `reach` of it that are in the colour that
         marks seam with no cut line beside it (GAP_RGB in src/main.c): a pink
-        that neither edge, their glow, the paper nor the grid comes near.
+        that neither edge, their glow, the paper nor the grid comes near, nor
+        the red stretch of an open notch pair where an edge or its glow
+        crosses it.
         Steps close to `clear_of`, where a notch mark lies on top, are left out."""
         left = min(x for x, _ in path) - reach - 1
         top = min(y for _, y in path) - reach - 1
@@ -158,7 +165,7 @@ class Desk:
                 for col in range(x - reach, x + reach + 1):
                     at = ((row - top) * width + (col - left)) * 3
                     red, green, blue = pixels[at:at + 3]
-                    count += red > green + 40 and blue > green + 8
+                    count += red > 160 and red > green + 40 and blue > green + 16
             return count
 
         counts = []
@@ -1124,6 +1131,757 @@ def check_gaps(launch, close, pattern):
     close(app, desk, "keyboard")
 
 
+def walk_pair(report, k, key):
+    """A notch pair's two screen positions from the report: its notches or its marks."""
+    x0, y0, x1, y1 = map(int, report[f"pair{k}.{key}_screen"].split(","))
+    return (x0, y0), (x1, y1)
+
+
+def lit_near(desk, centre, radius):
+    """Counts the screen pixels within radius of centre that the walk has lit: its
+    yellow (WALK_RGB in src/main.c), full or thinned over the paper, which
+    nothing else on the desk comes near."""
+    size = 2 * radius + 1
+    pixels = desk.grab(centre[0] - radius, centre[1] - radius, size, size)
+    count = 0
+    for row in range(size):
+        for col in range(size):
+            if (row - radius) ** 2 + (col - radius) ** 2 <= radius ** 2:
+                red, green, blue = pixels[(row * size + col) * 3:(row * size + col) * 3 + 3]
+                count += red > 235 and green > 190 and blue < 175
+    return count
+
+
+def tick_lit(desk, report, k):
+    """Counts the pixels round pair k's tick on the seam strip that are lit: the
+    strip's own colour with the walk's light over it."""
+    x, y = map(int, report[f"pair{k}.tick"].split(","))
+    pixels = desk.grab(x - 7, y - 10, 15, 21)
+    return sum(pixels[i] > 225 and 180 < pixels[i + 1] < 215 and pixels[i + 2] < 150
+               for i in range(0, len(pixels), 3))
+
+
+APART_COLOUR = (199, 41, 26)  # a pair that does not meet (APART_RGB in src/main.c)
+
+
+def check_open(desk, report, count, text, what):
+    """The count beside the seam strip says how many notch pairs are still open,
+    written in the colour of an open pair, or of a matched one when none is."""
+    assert_that(report["open"] == str(count) and report["open_text"] == text,
+                f"{what}: {text} beside the strip ({report['open']}, {report['open_text']})")
+    x, y = pair(report["open_count"])
+    pixels = desk.grab(int(x) - 60, int(y) - 10, 120, 21)
+    colour = APART_COLOUR if count else MATCH_COLOUR
+    written = sum(all(abs(pixels[i + c] - colour[c]) <= 40 for c in range(3)) for i in range(0, len(pixels), 3))
+    assert_that(written >= 40, f"{what}: the count is written in its colour ({written} pixels)")
+
+
+def coloured_near(desk, centre, radius, colours, tolerance):
+    """Counts the screen pixels within radius of centre that are in one of the colours."""
+    centre = (round(centre[0]), round(centre[1]))
+    size = 2 * radius + 1
+    pixels = desk.grab(centre[0] - radius, centre[1] - radius, size, size)
+    count = 0
+    for row in range(size):
+        for col in range(size):
+            if (row - radius) ** 2 + (col - radius) ** 2 <= radius ** 2:
+                at = (row * size + col) * 3
+                count += any(all(abs(a - b) <= tolerance for a, b in zip(pixels[at:at + 3], colour)) for colour in colours)
+    return count
+
+
+def red_near(desk, centre, radius):
+    """Counts the screen pixels within radius of centre that are the red of an
+    open pair's stretch, plain or under the glow of the selected edge: a red
+    with next to no green or blue in it, which the orange edge is not."""
+    centre = (round(centre[0]), round(centre[1]))
+    size = 2 * radius + 1
+    pixels = desk.grab(centre[0] - radius, centre[1] - radius, size, size)
+    count = 0
+    for row in range(size):
+        for col in range(size):
+            if (row - radius) ** 2 + (col - radius) ** 2 <= radius ** 2:
+                red, green, blue = pixels[(row * size + col) * 3:(row * size + col) * 3 + 3]
+                count += red > 150 and red - green > 80 and abs(green - blue) < 30
+    return count
+
+
+def line_over_stretch(desk, path, colour, ends):
+    """Follows a line drawn through the points of path where it runs along the
+    middle of a stretch (within 1 px of it, and 3 px in from its ends) and
+    tells, for each 1 px step, whether the line is there in its own colour:
+    it is not where the stretch's red lies over it."""
+    length = span(*ends)
+    inner = [(end[0] + (other[0] - end[0]) * 3 / length, end[1] + (other[1] - end[1]) * 3 / length)
+             for end, other in (ends, ends[::-1])]
+    left, top = round(min(x for x, _ in ends)) - 4, round(min(y for _, y in ends)) - 4
+    width, height = round(max(x for x, _ in ends)) + 5 - left, round(max(y for _, y in ends)) + 5 - top
+    pixels = desk.grab(left, top, width, height)
+    hits = []
+    for (x0, y0), (x1, y1) in zip(path, path[1:]):
+        steps = max(1, int(span((x0, y0), (x1, y1))))
+        for i in range(steps):
+            at = (x0 + (x1 - x0) * i / steps, y0 + (y1 - y0) * i / steps)
+            if off_path(at, inner) > 1.0:
+                continue
+            x, y = round(at[0]), round(at[1])
+            hits.append(any(all(abs(a - b) <= 60 for a, b in zip(
+                pixels[((row - top) * width + col - left) * 3:((row - top) * width + col - left) * 3 + 3], colour))
+                for row in range(y - 1, y + 2) for col in range(x - 1, x + 2)))
+    return hits
+
+
+def check_stretches(desk, report, what):
+    """Every notch pair that does not meet has a red stretch on the desk from
+    one of its marks to the other, running a little way on past both, with the
+    cut line, the edges and the marks drawn over it; a pair that meets has no
+    red about it at all."""
+    for k in range(int(report["pairs"])):
+        state, stretch = report[f"pair{k}.state"], report.get(f"pair{k}.stretch")
+        assert_that((stretch is not None) == (state == "apart"),
+                    f"{what}: pair {k + 1} ({state}) {'has' if state == 'apart' else 'has no'} stretch")
+        if state == "unmarked":
+            continue
+        marks = walk_pair(report, k, "mark")
+        if stretch is None:
+            for i, at in enumerate(marks + walk_pair(report, k, "notch")):
+                red = coloured_near(desk, at, 12, (APART_COLOUR,), 25)
+                assert_that(red == 0, f"{what}: pair {k + 1} meets and is left bare ({red} red pixels by mark {i})")
+            continue
+        x0, y0, x1, y1 = map(int, stretch.split(","))
+        ends = ((x0, y0), (x1, y1))
+        length = span(*ends)
+        assert_that(all(off_path(mark, list(ends)) <= 1.5 for mark in marks)
+                    and span(ends[0], marks[0]) < span(ends[0], marks[1]) and length >= span(*marks) + 8,
+                    f"{what}: pair {k + 1}'s stretch runs from one mark to the other and on past both "
+                    f"({stretch} past {marks})")
+        for i, (end, other) in enumerate((ends, ends[::-1])):
+            inside = (end[0] + (other[0] - end[0]) * 3 / length, end[1] + (other[1] - end[1]) * 3 / length)
+            red = red_near(desk, inside, 4)
+            assert_that(red >= 6, f"{what}: pair {k + 1}'s stretch is red at its end by mark {i} ({red} red pixels)")
+        if length > 150:
+            quarter = ((3 * x0 + x1) / 4, (3 * y0 + y1) / 4)
+            red = red_near(desk, quarter, 4)
+            assert_that(1 <= red <= 24, f"{what}: pair {k + 1}'s long stretch is a thin line between its ends ({red})")
+        over = sum(coloured_near(desk, mark, 5, (*EDGE_COLOURS, SEAM_COLOUR), 3) for mark in marks)
+        assert_that(over >= 3, f"{what}: the marks and lines at pair {k + 1} are drawn over its stretch ({over} pixels)")
+        if report[f"pair{k}.on_cut"] == "1" and "seam_cut_path" in report:
+            # The seam's cut line runs through the stretch with its dashes as
+            # they are everywhere else: the red lies under them.
+            hits = line_over_stretch(desk, screen_path(report["seam_cut_path"]), SEAM_COLOUR, ends)
+            assert_that(len(hits) >= 6 and sum(hits) >= 0.3 * len(hits),
+                        f"{what}: the cut line is drawn over pair {k + 1}'s stretch, dashes and all "
+                        f"({sum(hits)} of {len(hits)} steps along it inked)")
+
+
+def notch_distances(pattern):
+    """How far along each edge of a pattern file its notches sit, pair by pair, in mm."""
+    with open(pattern) as f:
+        pieces = json.load(f)["pieces"]
+    along = []
+    for piece in pieces:
+        run, walked = [0.0], 0.0
+        for (x0, y0), (x1, y1) in zip(piece["edge"], piece["edge"][1:]):
+            walked += ((x1 - x0) ** 2 + (y1 - y0) ** 2) ** 0.5
+            run.append(walked)
+        along.append([run[i] for i in sorted(piece.get("notches", [piece["notch_vertex"]]))])
+    return list(zip(*along))
+
+
+def check_pair_rows(desk, report, pattern, walk, what):
+    """The side panel lists the notch pairs in order along the seam, one row
+    each: how far along each edge the pair sits, and whether its marks meet
+    as the edges lie at this allowance. Only the row of the pair the walk is
+    at is lit."""
+    left, top, width, height = map(int, report["pair_list"].split(","))
+    cx, cy, cw, ch = map(int, report["canvas"].split(","))
+    assert_that(left >= cx + cw and top > cy, f"{what}: the list of notch pairs is in the side panel")
+    rows = []
+    for k, (facing, bag) in enumerate(notch_distances(pattern)):
+        state = report[f"pair{k}.state"]
+        sits = {"meets": "\u2713 meets", "unmarked": "no mark"}.get(state) or f"{float(report[f'pair{k}.gap']):.1f} mm apart"
+        reads = f"{facing:.1f} \u00b7 {bag:.1f} mm, {sits}"
+        assert_that(report[f"pair{k}.row_text"] == reads,
+                    f"{what}: pair {k + 1}'s row reads {reads} ({report[f'pair{k}.row_text']})")
+        x, y = map(int, report[f"pair{k}.row"].split(","))
+        assert_that(left < x < left + width and top < y < top + height, f"{what}: pair {k + 1}'s row is in the list")
+        rows.append(y)
+        pixels = desk.grab(x - 100, y - 7, 200, 15)
+        lit = sum(pixels[i] > 235 and pixels[i + 1] > 190 and pixels[i + 2] < 175 for i in range(0, len(pixels), 3))
+        assert_that(lit >= 1500 if k == walk else lit == 0,
+                    f"{what}: pair {k + 1}'s row is {'lit' if k == walk else 'not lit'} ({lit} lit pixels)")
+    assert_that(len(rows) == int(report["pairs"]) and rows == sorted(rows) and len(set(rows)) == len(rows),
+                f"{what}: one row for each pair, in order along the seam")
+
+
+def desk_pixels(desk, report):
+    left, top, width, height = map(int, report["canvas"].split(","))
+    return desk.grab(left, top, width, height), (left, top, width, height)
+
+
+def changed_pixels(before, after, box):
+    """Screen positions of the pixels that differ between two grabs of the same rectangle."""
+    left, top, width, height = box
+    changed = []
+    for row in range(height):
+        a, b = before[row * width * 3:(row + 1) * width * 3], after[row * width * 3:(row + 1) * width * 3]
+        if a != b:
+            changed += [(left + col, top + row) for col in range(width) if a[col * 3:col * 3 + 3] != b[col * 3:col * 3 + 3]]
+    return changed
+
+
+def check_walk_adds_only(desk, plain, box, report, k, what):
+    """With the walk at pair k, the desk may differ from the same desk not being
+    walked only by what the walk puts on it: the light round the pair's notches
+    and marks, and its badge with the line out to it. Elsewhere every pixel
+    is as it was, the red stretches of the open pairs too, and the edges and
+    the cut lines are as they were everywhere, under the walk's light too."""
+    walked, _ = desk_pixels(desk, report)
+    notches, marks = walk_pair(report, k, "notch"), walk_pair(report, k, "mark")
+    left, top, width, height = map(int, report["walk_badge"].split(","))
+    middle = ((marks[0][0] + marks[1][0]) / 2, (marks[0][1] + marks[1][1]) / 2)
+    nearest = (min(max(middle[0], left), left + width), min(max(middle[1], top), top + height))
+    stray = [p for p in changed_pixels(plain, walked, box)
+             if not (any(span(p, n) <= 20 for n in notches) or any(span(p, m) <= 12 for m in marks)
+                     or (left - 2 <= p[0] <= left + width + 2 and top - 2 <= p[1] <= top + height + 2)
+                     or off_path(p, [middle, nearest]) <= 3)]
+    assert_that(not stray, f"{what}: the walk changes nothing on the desk but its own marks "
+                           f"({len(stray)} other pixels differ, first at {stray[:3]})")
+
+    def redrawn(point):
+        """Whether a pixel that an edge or a cut line fills has changed by more
+        than the trace its soft rim takes from what lies under it."""
+        at = ((point[1] - box[1]) * box[2] + point[0] - box[0]) * 3
+        was, now = plain[at:at + 3], walked[at:at + 3]
+        return (any(all(abs(a - b) <= 3 for a, b in zip(was, colour)) for colour in (*EDGE_COLOURS, SEAM_COLOUR))
+                and any(abs(a - b) > 12 for a, b in zip(was, now)))
+
+    over = [p for p in changed_pixels(plain, walked, box) if redrawn(p)]
+    assert_that(not over, f"{what}: no pixel filled by an edge or a cut line is drawn differently "
+                          f"({len(over)} are, first at {over[:3]})")
+
+
+def check_walk(launch, close, single_copy):
+    """The seam walk: W, the arrow keys and the ticks of the seam strip step from
+    notch pair to notch pair; each stop lights the pair and says how its marks sit."""
+    app, desk = launch(NOTCHED)
+    start = wait_shown(desk)
+    assert_that(start["pairs"] == "3" and start["match_pair"] == "1", "the notched pocket has three notch pairs")
+    assert_that(start["walk"] == "-1", "the seam is not being walked to begin with")
+    sx, sy, sw, sh = map(int, start["strip"].split(","))
+    cx, cy, cw, ch = map(int, start["canvas"].split(","))
+    assert_that(sy == cy + ch and sx == cx and sw > cw // 2, "the seam strip runs along the bottom of the desk")
+    count_at, next_at = pair(start["open_count"]), pair(start["next_open_button"])
+    assert_that(sx + sw < count_at[0] < next_at[0] < cx + cw and all(sy < y < sy + sh for _, y in (count_at, next_at)),
+                "the count of open pairs and the way to the next one stand beside the strip, under the desk")
+    ticks = [pair(start[f"pair{k}.tick"]) for k in range(3)]
+    assert_that(sx < ticks[0][0] < ticks[1][0] < ticks[2][0] < sx + sw and all(sy < y < sy + sh for _, y in ticks),
+                "one tick per pair on the strip, in order along the seam")
+    assert_that(all(start[f"pair{k}.state"] == "apart" and float(start[f"pair{k}.gap"]) > 50 for k in range(3)),
+                "laid out apart, no pair meets")
+    time.sleep(0.3)
+    check_open(desk, start, 3, "3 of 3 open", "laid out apart")
+    check_pair_rows(desk, start, NOTCHED, -1, "laid out apart")
+    check_stretches(desk, start, "laid out apart")
+    # The strip and what stands beside it are drawn the same to the pixel
+    # whatever is redrawn along with them, such as the rows of the list.
+    desk.xdo("mousemove", *CLEAR_SPOT)
+    time.sleep(0.3)
+    strip_row = desk.grab(sx, sy, cw, sh)
+    desk.key("w")
+    desk.wait("a walk started to redraw the strip", lambda r: r["walk"] == "0")
+    desk.key("Escape")
+    desk.wait("and ended again", lambda r: r["walk"] == "-1")
+    time.sleep(0.3)
+    assert_that(desk.grab(sx, sy, cw, sh) == strip_row, "the strip, its ticks and the count are drawn exactly as before")
+    assert_that(start["next_open_enabled"] == "1", "there is an open pair to go to")
+
+    # Match the edges at the middle pair, then walk: W starts at the first pair.
+    desk.key("m")
+    desk.wait("notches matched", lambda r: r["matched"] == "1")
+    desk.xdo("mousemove", *CLEAR_SPOT)
+    time.sleep(0.4)
+    still = read_report(desk.report_path)
+    check_open(desk, still, 2, "2 of 3 open", "matched at the middle pair")
+    check_pair_rows(desk, still, NOTCHED, -1, "matched at the middle pair")
+    check_stretches(desk, still, "matched at the middle pair")
+    assert_that(still["pair0.row_text"].endswith(", 1.4 mm apart") and still["pair1.row_text"].endswith(", \u2713 meets")
+                and still["pair2.row_text"].endswith(", 2.0 mm apart"), "the list says which pairs meet")
+    assert_that([pair(still[f"pair{k}.tick"]) for k in range(3)] == ticks,
+                "the ticks keep their places on the strip as the count changes")
+    plain, box = desk_pixels(desk, still)
+    kept = ("piece0.offset", "piece1.offset", "piece0.path", "piece1.path", "piece0.flipped", "piece1.flipped",
+            "scale", "undo", "redo", "matched", "selected", "allowance", "seam_cut", "canvas")
+
+    def unmoved(report, what, keys=kept, since=still):
+        for key in keys:
+            assert_that(report.get(key) == since.get(key),
+                        f"{what}: {key} is as it was ({report.get(key)} vs {since.get(key)})")
+
+    desk.key("w")
+    r = desk.wait("W starts the walk at the first pair", lambda r: r["walk"] == "0")
+    unmoved(r, "starting the walk")
+    assert_that(r["pair0.state"] == "apart" and abs(float(r["pair0.gap"]) - 2 ** 0.5) < 1e-3,
+                "the first pair's notches sit 1.4 mm apart")
+    assert_that(r["pair1.state"] == "meets" and float(r["pair1.gap"]) == 0.0, "the matched pair meets")
+    assert_that(r["pair2.state"] == "apart" and abs(float(r["pair2.gap"]) - 2.0) < 1e-3,
+                "the last pair's notches sit 2.0 mm apart")
+    assert_that(r["walk_badge_text"] == "Pair 1 \u00b7 1.4 mm apart", f"the desk says so ({r['walk_badge_text']})")
+    assert_that(r["hint"].startswith("Pair 1 of 3: the notches sit 1.4 mm apart"), f"and so does the hint ({r['hint']})")
+
+    # The pair is lit on both edges, and only that pair; its tick is lit on the strip.
+    def check_lit(report, k, what):
+        time.sleep(0.3)
+        for other in range(3):
+            for i, notch in enumerate(walk_pair(report, other, "notch")):
+                lit = lit_near(desk, notch, 20)
+                assert_that(lit >= 150 if other == k else lit == 0,
+                            f"{what}: pair {other + 1}'s notch on edge {i} is {'lit' if other == k else 'not lit'} "
+                            f"({lit} lit pixels)")
+            lit = tick_lit(desk, report, other)
+            assert_that(lit >= 60 if other == k else lit == 0,
+                        f"{what}: tick {other + 1} on the strip is {'lit' if other == k else 'not lit'} ({lit})")
+
+    check_lit(r, 0, "at the first pair")
+    check_walk_adds_only(desk, plain, box, r, 0, "at the first pair")
+    check_stretches(desk, r, "walking at the first pair")
+
+    # The arrow keys step, in order, and stop at either end of the seam.
+    for keys, lands in (("Right", "1"), ("Right", "2"), ("Right", "2"), ("Left", "1"), ("Down", "2"),
+                        ("Up", "1"), ("Home", "0"), ("End", "2"), ("Left", "1")):
+        desk.key(keys)
+        time.sleep(0.15)
+        r = desk.wait(f"{keys} puts the walk at pair {int(lands) + 1}", lambda r: r["walk"] == lands)
+        unmoved(r, f"stepping with {keys}")
+    assert_that(r["walk_badge_text"] == "Pair 2 \u2713 notches meet", f"the matched pair meets ({r['walk_badge_text']})")
+    check_lit(r, 1, "at the matched pair")
+    check_walk_adds_only(desk, plain, box, r, 1, "at the matched pair")
+    # With Shift they neither step nor nudge.
+    desk.key("shift+Right", "shift+Down")
+    time.sleep(0.3)
+    r = read_report(desk.report_path)
+    assert_that(r["walk"] == "1", "Shift with an arrow key does not step")
+    unmoved(r, "Shift with an arrow key while walking")
+
+    # N goes straight to the next pair that does not meet, passing over the
+    # matched one and on round the end of the seam; Shift+N goes back the same way.
+    for keys, lands in (("n", "2"), ("n", "0"), ("n", "2"), ("shift+n", "0"), ("shift+n", "2")):
+        desk.key(keys)
+        time.sleep(0.15)
+        r = desk.wait(f"{keys} puts the walk at open pair {int(lands) + 1}", lambda r: r["walk"] == lands)
+        unmoved(r, f"jumping with {keys}")
+        assert_that(r["open"] == "2", "jumping leaves the count as it was")
+    assert_that(r["walk_badge_text"] == "Pair 3 \u00b7 2.0 mm apart", f"the desk says how it sits ({r['walk_badge_text']})")
+    check_lit(r, 2, "at the last open pair")
+    # So does the button beside the strip, and the arrow keys carry on from there.
+    for lands in ("0", "2"):
+        desk.click(desk.control("next_open_button"))
+        r = desk.wait(f"Next open puts the walk at pair {int(lands) + 1}", lambda r: r["walk"] == lands)
+        unmoved(r, "jumping with Next open")
+    desk.key("Left")
+    desk.wait("an arrow key after Next open", lambda r: r["walk"] == "1")
+    desk.xdo("mousemove", *CLEAR_SPOT)
+
+    # Clicking a tick goes straight to that pair.
+    desk.click(ticks[2])
+    r = desk.wait("clicking the last tick", lambda r: r["walk"] == "2")
+    unmoved(r, "clicking a tick")
+    desk.click((ticks[0][0] + 4, ticks[0][1] + 12))
+    r = desk.wait("clicking by the first tick", lambda r: r["walk"] == "0")
+    desk.click(((ticks[0][0] + ticks[1][0]) // 2, ticks[0][1]))
+    time.sleep(0.3)
+    assert_that(read_report(desk.report_path)["walk"] == "0", "a click between two ticks goes nowhere")
+    # The arrow keys carry on from there, though the click was not on the desk.
+    desk.key("Right")
+    desk.wait("an arrow key after a click on the strip", lambda r: r["walk"] == "1")
+
+    # Esc ends the walk; the light goes and the arrow keys nudge again.
+    desk.xdo("mousemove", *CLEAR_SPOT)
+    desk.key("Escape")
+    r = desk.wait("Esc ends the walk", lambda r: r["walk"] == "-1")
+    unmoved(r, "ending the walk")
+    time.sleep(0.3)
+    after, _ = desk_pixels(desk, r)
+    assert_that(not changed_pixels(plain, after, box), "the desk is drawn exactly as before the walk")
+    assert_that(all(tick_lit(desk, r, k) == 0 for k in range(3)), "no tick is lit once the walk is over")
+    desk.key("Right")
+    r = desk.wait("an arrow key nudges once the walk is over",
+                  lambda r: r["matched"] == "0" and r["undo"] == str(int(still["undo"]) + 1))
+    assert_that(r["walk"] == "-1", "and does not start the walk")
+    desk.key("ctrl+z")
+    desk.wait("the nudge undone", lambda r: r["matched"] == "1" and r["undo"] == still["undo"])
+
+    # Not walking, N starts the walk at the first open pair and Shift+N at the
+    # last; neither is a step to undo.
+    rested = read_report(desk.report_path)
+    for keys, lands in (("n", "0"), ("shift+n", "2")):
+        desk.key(keys)
+        r = desk.wait(f"{keys} starts the walk at open pair {int(lands) + 1}", lambda r: r["walk"] == lands)
+        unmoved(r, f"starting the walk with {keys}", since=rested)
+        desk.key("Escape")
+        desk.wait("that walk ended", lambda r: r["walk"] == "-1")
+
+    # Clicking a pair's row in the side panel starts the walk at that pair and
+    # lights its row; the strip's ticks and the count beside it stay as they
+    # are, and the arrow keys carry on from there.
+    for k in (2, 0):
+        desk.click(tuple(map(int, rested[f"pair{k}.row"].split(","))))
+        r = desk.wait(f"clicking pair {k + 1}'s row puts the walk there", lambda r: r["walk"] == str(k))
+        unmoved(r, f"clicking pair {k + 1}'s row", since=rested)
+        desk.xdo("mousemove", *CLEAR_SPOT)
+        time.sleep(0.3)
+        check_pair_rows(desk, r, NOTCHED, k, f"walking at pair {k + 1}")
+        check_lit(r, k, f"after clicking pair {k + 1}'s row")
+        check_open(desk, r, 2, "2 of 3 open", f"after clicking pair {k + 1}'s row")
+        for key in [f"pair{j}.tick" for j in range(3)] + ["strip", "open_count", "next_open_button", "next_open_enabled"]:
+            assert_that(r[key] == rested[key], f"clicking a row leaves {key} as it was")
+    desk.key("Right")
+    r = desk.wait("an arrow key after a click on a row", lambda r: r["walk"] == "1")
+    desk.xdo("mousemove", *CLEAR_SPOT)
+    time.sleep(0.3)
+    check_pair_rows(desk, r, NOTCHED, 1, "stepped on by an arrow key")
+    desk.key("Escape")
+    r = desk.wait("the walk from the list ended", lambda r: r["walk"] == "-1")
+    time.sleep(0.3)
+    check_pair_rows(desk, r, NOTCHED, -1, "once the walk is over")
+
+    # Clicking a tick starts the walk there.
+    desk.click(ticks[1])
+    desk.wait("a click on a tick starts the walk at its pair", lambda r: r["walk"] == "1")
+
+    # With a seam allowance the marks are the notches carried out to the cut
+    # line, and the walk says whether those meet. Setting it is no step of the walk.
+    r = set_width(desk, "10")
+    assert_that(r["walk"] == "1" and r["seam_cut"] == "1", "the walk stays where it is while the allowance is set")
+    for key in ("piece0.offset", "piece1.offset", "piece0.path", "piece1.path", "scale"):
+        assert_that(r[key] == still[key], f"{key} is untouched by the allowance")
+    assert_that(r["pair1.state"] == "meets" and r["pair1.on_cut"] == "1", "the matched pair's marks meet on the cut line")
+    assert_that(r["walk_badge_text"] == "Pair 2 \u2713 marks meet", f"the desk says so ({r['walk_badge_text']})")
+    assert_that(r["hint"].startswith("Pair 2 of 3: the marks meet on the cut line, 10.0 mm from the seam"),
+                f"and so does the hint ({r['hint']})")
+    scale = float(r["scale"])
+    for k in range(3):
+        x0, y0, x1, y1 = map(float, r[f"pair{k}.mark"].split(","))
+        gap = ((x1 - x0) ** 2 + (y1 - y0) ** 2) ** 0.5
+        assert_that(abs(gap - float(r[f"pair{k}.gap"])) < 2e-3,
+                    f"pair {k + 1}'s gap is the distance between its two marks ({gap} vs {r[f'pair{k}.gap']})")
+        for i, (notch, mark) in enumerate(zip(walk_pair(r, k, "notch"), walk_pair(r, k, "mark"))):
+            away = span(notch, mark) / scale
+            assert_that(9.5 < away < 12.5, f"pair {k + 1}'s mark on edge {i} is a seam allowance from its notch ({away})")
+    assert_that(r["pair0.state"] == "apart" and r["pair2.state"] == "apart" and float(r["pair2.gap"]) > 0.3,
+                "the other two pairs' marks do not meet")
+    desk.xdo("mousemove", *CLEAR_SPOT)
+    time.sleep(0.3)
+    check_open(desk, r, 2, "2 of 3 open", "at a 10 mm allowance")
+    check_pair_rows(desk, r, NOTCHED, 1, "at a 10 mm allowance")
+    with_lines = dict(r)
+    lined = kept + ("seam_cut_path", "seam_cut_length", "piece0.cut_path", "piece1.cut_path",
+                    "piece0.cut_notch", "piece1.cut_notch")
+    desk.key("Escape")
+    r = desk.wait("walk ended to look at the bare desk", lambda r: r["walk"] == "-1")
+    time.sleep(0.3)
+    plain, box = desk_pixels(desk, r)
+    # The open pairs' stretches lie along the cut line, under it: the line
+    # is dashed all the way along as ever, and the matched pair is bare.
+    check_stretches(desk, r, "with a cut line")
+    assert_that("pair0.stretch" in r and "pair2.stretch" in r and "pair1.stretch" not in r,
+                "the two pairs whose marks sit apart on the cut line are marked, the matched one is not")
+    dashed_along(desk, screen_path(r["seam_cut_path"]), SEAM_COLOUR, "with the open pairs marked: the seam's cut line")
+    for k in (2, 0, 1):
+        desk.click(ticks[k])
+        r = desk.wait(f"walk at pair {k + 1} with the cut line drawn", lambda r: r["walk"] == str(k))
+        desk.xdo("mousemove", *CLEAR_SPOT)
+        unmoved(r, f"walking to pair {k + 1} with a cut line", keys=lined, since=with_lines)
+        check_lit(r, k, f"at pair {k + 1} with a cut line")
+        for i, mark in enumerate(walk_pair(r, k, "mark")):
+            assert_that(lit_near(desk, mark, 9) >= 60, f"pair {k + 1}'s mark on the cut line is lit (edge {i})")
+        check_walk_adds_only(desk, plain, box, r, k, f"at pair {k + 1} with a cut line")
+        check_stretches(desk, r, f"walking at pair {k + 1} with a cut line")
+        shown = f"{float(r[f'pair{k}.gap']):.1f} mm apart"
+        assert_that(r["walk_badge_text"] == (f"Pair {k + 1} \u00b7 {shown}" if k != 1 else "Pair 2 \u2713 marks meet"),
+                    f"the desk says how pair {k + 1} sits ({r['walk_badge_text']})")
+        left, top, width, height = map(int, r["walk_badge"].split(","))
+        assert_that(cx + 38 <= left and left + width <= cx + cw and cy + 22 <= top and top + height <= cy + ch,
+                    f"pair {k + 1}'s badge is wholly on the desk")
+
+    # Moving an edge is still done by dragging; the walk follows what it finds.
+    walked = desk.wait("walk at the matched pair", lambda r: r["walk"] == "1")
+    grip = tuple(map(int, walked["piece1.ends_screen"].split(",")[2:]))
+    desk.drag(grip, (grip[0] + 70, grip[1] - 30))
+    r = desk.wait("bag dragged away while walking",
+                  lambda r: r["matched"] == "0" and r["dragging"] == "0" and r["walk"] == "1")
+    assert_that(r["pair1.state"] == "apart" and float(r["pair1.gap"]) > 5, "the walk sees the marks part")
+    assert_that(r["open"] == "3" and r["open_text"] == "3 of 3 open", "and counts the pair as open again")
+    assert_that(r["pair1.row_text"].endswith(f", {float(r['pair1.gap']):.1f} mm apart"),
+                f"and its row in the list says how far apart ({r['pair1.row_text']})")
+    assert_that(r["walk_badge_text"].startswith("Pair 2 \u00b7 ") and r["walk_badge_text"].endswith(" mm apart"),
+                f"and says how far ({r['walk_badge_text']})")
+    desk.key("ctrl+z")
+    r = desk.wait("drag undone while walking", lambda r: r["matched"] == "1" and r["walk"] == "1")
+    assert_that(r["pair1.state"] == "meets", "the marks meet again")
+    assert_that(r["open"] == "2" and r["open_text"] == "2 of 3 open", "and the count is back at two")
+
+    # Zoomed in on one pair, stepping brings the next onto the desk without
+    # moving an edge or changing the zoom.
+    spot = walk_pair(r, 1, "notch")[0]
+    desk.xdo("mousemove", *spot)
+    for _ in range(9):
+        desk.xdo("click", 4)
+    zoomed = desk.wait("zoomed in on the matched pair", lambda r: float(r["scale"]) > 3 * float(still["scale"]))
+    desk.xdo("mousemove", *CLEAR_SPOT)
+    time.sleep(0.3)
+    zoomed = read_report(desk.report_path)
+
+    def on_show(report, k):
+        return all(cx + 38 < x < cx + cw and cy + 22 < y < cy + ch
+                   for x, y in walk_pair(report, k, "notch") + walk_pair(report, k, "mark"))
+
+    assert_that(not on_show(zoomed, 0) and not on_show(zoomed, 2), "the other pairs are off the desk at this zoom")
+    for keys, k in (("Right", 2), ("Home", 0), ("Right", 1)):
+        desk.key(keys)
+        r = desk.wait(f"{keys} at this zoom", lambda r: r["walk"] == str(k))
+        assert_that(on_show(r, k), f"pair {k + 1} is brought onto the desk")
+        unmoved(r, f"stepping to pair {k + 1} zoomed in", since=zoomed,
+                keys=("piece0.offset", "piece1.offset", "scale", "undo", "matched", "allowance"))
+        left, top, width, height = map(int, r["walk_badge"].split(","))
+        assert_that(cx + 38 <= left and left + width <= cx + cw and cy + 22 <= top and top + height <= cy + ch,
+                    f"pair {k + 1}'s badge is on the desk at this zoom")
+    close(app, desk, "keyboard")
+
+    # The walk is not part of the layout: the pattern reopens as it was left, not walking.
+    app, desk = launch(NOTCHED)
+    back = wait_shown(desk)
+    assert_that(back["walk"] == "-1", "a reopened pattern is not being walked")
+    for key in ("piece0.offset", "piece1.offset", "allowance", "matched"):
+        assert_that(back[key] == with_lines[key], f"{key} is the same after reopening")
+    # The toolbar button starts and ends the walk too.
+    desk.click(desk.control("walk_button"))
+    desk.wait("the Walk seam button starts the walk", lambda r: r["walk"] == "0")
+    desk.key("Right")
+    desk.wait("arrow keys step after the button", lambda r: r["walk"] == "1")
+    desk.click(desk.control("walk_button"))
+    desk.wait("the Walk seam button ends the walk", lambda r: r["walk"] == "-1")
+    close(app, desk, "keyboard")
+
+    # A pattern with the one notch pair has the one tick, and the walk stays on it.
+    app, desk = launch(single_copy)
+    start = wait_shown(desk)
+    assert_that(start["pairs"] == "1" and start["walk"] == "-1", "the plain pocket has one notch pair")
+    desk.key("w")
+    r = desk.wait("W walks the one pair", lambda r: r["walk"] == "0")
+    assert_that(r["walk_badge_text"].startswith("Pair 1 \u00b7 ") and r["pair0.gap"] == start["notch_gap"],
+                "its gap is the gap between the notches")
+    desk.key("Right", "Left", "End")
+    time.sleep(0.3)
+    r = read_report(desk.report_path)
+    assert_that(r["walk"] == "0" and r["piece0.offset"] == start["piece0.offset"] and r["undo"] == "0",
+                "the arrow keys leave the walk on it and the edges alone")
+    # Its one pair is open, and the walk is on it: there is no other to jump to.
+    assert_that(r["open_text"] == "1 of 1 open" and r["next_open_enabled"] == "0",
+                "the only open pair is the one the walk is at")
+    desk.key("n", "shift+n")
+    time.sleep(0.3)
+    assert_that(read_report(desk.report_path)["walk"] == "0", "N stays on the only open pair")
+    desk.key("w")
+    r = desk.wait("W ends the walk", lambda r: r["walk"] == "-1")
+    assert_that(r["next_open_enabled"] == "1", "not walking, the open pair can be jumped to")
+    # Matched, no pair is open: the count says so and N has nowhere to go.
+    desk.key("m")
+    r = desk.wait("the one pair matched", lambda r: r["matched"] == "1" and r["open"] == "0")
+    desk.xdo("mousemove", *CLEAR_SPOT)
+    time.sleep(0.3)
+    check_open(desk, r, 0, "Pair meets", "with its one pair matched")
+    check_pair_rows(desk, r, single_copy, -1, "with its one pair matched")
+    check_stretches(desk, r, "with its one pair matched")
+    assert_that(r["next_open_enabled"] == "0", "Next open is greyed out")
+    desk.key("n")
+    desk.click(desk.control("next_open_button"))
+    time.sleep(0.3)
+    r = read_report(desk.report_path)
+    assert_that(r["walk"] == "-1" and r["undo"] == "1", "N and Next open do not start a walk with nothing open")
+    close(app, desk, "keyboard")
+
+
+PLAIN_TICK = (84, 82, 74)  # the tick of a pair that meets: the strip's own ink (STRIP_INK_RGB in src/main.c)
+
+
+def tick_colours(desk, report, k):
+    """How many pixels of pair k's tick on the strip, clear of the seam it
+    stands on, are plain, red and green."""
+    x, y = map(int, report[f"pair{k}.tick"].split(","))
+    pixels = desk.grab(x - 1, y - 6, 3, 13)
+    return {name: sum(all(abs(pixels[(row * 3 + col) * 3 + c] - colour[c]) <= 45 for c in range(3))
+                      for row in (0, 1, 2, 3, 9, 10, 11, 12) for col in range(3))
+            for name, colour in (("plain", PLAIN_TICK), ("red", APART_COLOUR), ("green", MATCH_COLOUR))}
+
+
+def check_in_step(desk, report, pattern, what):
+    """The seam strip, the panel's list and the count beside the strip say the
+    same thing as each other and as the desk: each pair's tick is in the
+    colour of how its row says it sits, the count is the number of rows that
+    do not meet, and the marker on the strip and the lit row are at the pair
+    the walk is at, with that row in view."""
+    pairs, walk = int(report["pairs"]), int(report["walk"])
+    states = [report[f"pair{k}.state"] for k in range(pairs)]
+    # The list against the desk, and its lit row against the walk.
+    check_pair_rows(desk, report, pattern, walk, what)
+    # The count against the list.
+    open_now = sum(state != "meets" for state in states)
+    text = (f"{open_now} of {pairs} open" if open_now else "Pair meets" if pairs == 1 else f"All {pairs} meet")
+    check_open(desk, report, open_now, text, what)
+    # (Nothing can be jumped to while an edge is in the hand.)
+    elsewhere = any(state != "meets" for k, state in enumerate(states) if k != walk) and report["dragging"] == "0"
+    assert_that(report["next_open_enabled"] == ("1" if elsewhere else "0"),
+                f"{what}: Next open is {'live' if elsewhere else 'greyed out'}, as the count and the walk have it")
+    # The strip against the list and the count: a red tick for each pair
+    # that is open, a plain one for each that meets, and where the marker is.
+    for k, state in enumerate(states):
+        inked = tick_colours(desk, report, k)
+        shown = "plain" if state == "meets" else "red"
+        assert_that(inked[shown] >= 6 and all(count == 0 for name, count in inked.items() if name != shown),
+                    f"{what}: pair {k + 1} is {state}, so its tick on the strip is {shown} ({inked})")
+        lit = tick_lit(desk, report, k)
+        assert_that(lit >= 60 if k == walk else lit == 0,
+                    f"{what}: the strip's marker is {'at' if k == walk else 'not at'} pair {k + 1} ({lit})")
+    if walk >= 0:
+        left, top, width, height = map(int, report["panel"].split(","))
+        x, y = map(int, report[f"pair{walk}.row"].split(","))
+        assert_that(left < x < left + width and top + 8 <= y <= top + height - 8,
+                    f"{what}: the row of the pair the walk is at is in view in the panel (at {y}, panel {top} to {top + height})")
+        assert_that(report["walk_badge_text"].startswith(f"Pair {walk + 1} "), f"{what}: the desk's badge is that pair's")
+
+
+def check_walk_in_step(launch, close, one_pair, notched):
+    """Open a pattern, walk to the first pair that does not meet, and from there
+    on the strip, the list and the count keep in step with each other through
+    everything that changes how the pairs sit or where the walk is."""
+    app, desk = launch(one_pair)
+    wait_shown(desk)
+    desk.key("w")
+    desk.wait("the first pattern walked", lambda r: r["walk"] == "0")
+    # Open the pattern over one that is being walked: nothing of that walk is left.
+    desk.key("ctrl+o")
+    time.sleep(1.5)
+    desk.xdo("type", "--delay", "40", os.path.basename(notched))
+    time.sleep(0.6)
+    desk.key("Return")
+    r = desk.wait("the notched pattern opened from the dialog", lambda r: r["pairs"] == "3" and r["dragging"] == "0",
+                  timeout=8.0)
+    desk.xdo("mousemove", *CLEAR_SPOT)
+    time.sleep(0.5)
+    r = read_report(desk.report_path)
+    assert_that(r["walk"] == "-1" and r["walk_button"] and "walk_badge" not in r, "a pattern just opened is not being walked")
+    check_in_step(desk, r, notched, "just opened")
+
+    def settle(what, predicate):
+        report = desk.wait(what, predicate)
+        desk.xdo("mousemove", *CLEAR_SPOT)
+        time.sleep(0.35)
+        report = read_report(desk.report_path)
+        check_in_step(desk, report, notched, what)
+        return report
+
+    # Lay the edges so that the first pair meets and the other two do not:
+    # the walk goes to the second pair, the first that is open.
+    desk.key("m")
+    desk.wait("matched at the middle pair", lambda r: r["matched"] == "1")
+    desk.key("Left", "Up")
+    r = settle("the first pair brought together", lambda r: r["pair0.state"] == "meets" and r["undo"] == "3")
+    assert_that([r[f"pair{k}.state"] for k in range(3)] == ["meets", "apart", "apart"] and r["open_text"] == "2 of 3 open",
+                "the first pair meets and the other two are open")
+    desk.key("n")
+    r = settle("N walks to the first pair that does not meet", lambda r: r["walk"] == "1")
+    assert_that(r["walk_badge_text"] == "Pair 2 \u00b7 1.4 mm apart", f"which is the second ({r['walk_badge_text']})")
+
+    # Pointing at a tick says how far along each edge its pair sits and how
+    # far apart its marks are; a tip with that comes up by the tick.
+    lengths = notch_distances(notched)
+    for k, sits in ((0, "the notches meet on the seam"), (2, "the notches sit 3.2 mm apart on the seam")):
+        x, y = map(int, r[f"pair{k}.tick"].split(","))
+        left, top = max(x - 260, 0), y - 110
+        before = desk.grab(left, top, 520, 180)
+        desk.xdo("mousemove", x, y)
+        tip = desk.wait(f"pointing at tick {k + 1}", lambda r: r["strip_hover"] == str(k))["strip_tip"]
+        reads = (f"Pair {k + 1} of 3: {sits} (no seam allowance set)./"
+                 f"{lengths[k][0]:.1f} mm along Pocket facing, {lengths[k][1]:.1f} mm along Pocket bag.")
+        assert_that(tip == reads, f"pointing at tick {k + 1} gives its distances ({tip})")
+        time.sleep(1.6)
+        after = desk.grab(left, top, 520, 180)
+        shown = len(changed_pixels(before, after, (left, top, 520, 180)))
+        assert_that(shown >= 3000, f"a tip comes up by tick {k + 1} ({shown} pixels changed)")
+        desk.xdo("mousemove", *CLEAR_SPOT)
+        desk.wait("pointer off the strip", lambda r: r["strip_hover"] == "-1")
+        time.sleep(0.4)
+        assert_that(desk.grab(left, top, 520, 180) == before, "and goes when the pointer leaves")
+
+    # Stepping, by key, by tick and by row, onto pairs that meet and pairs that do not.
+    desk.key("Right")
+    settle("stepped on to the last pair", lambda r: r["walk"] == "2")
+    desk.key("Home")
+    r = settle("stepped back to the pair that meets", lambda r: r["walk"] == "0")
+    assert_that(r["walk_badge_text"] == "Pair 1 \u2713 notches meet", "the walk is at the pair that meets")
+    desk.click(pair(r["pair2.tick"]))
+    r = settle("walked to the last pair by its tick", lambda r: r["walk"] == "2")
+    desk.click(pair(r["pair1.row"]))
+    r = settle("walked to the second pair by its row", lambda r: r["walk"] == "1")
+    desk.click(desk.control("next_open_button"))
+    r = settle("walked on to the next open pair by Next open", lambda r: r["walk"] == "2")
+
+    # Whatever moves the marks: undo and redo, the allowance, an edge turned over.
+    desk.key("ctrl+z", "ctrl+z")
+    r = settle("the two nudges undone while walking", lambda r: r["undo"] == "1" and r["matched"] == "1")
+    assert_that([r[f"pair{k}.state"] for k in range(3)] == ["apart", "meets", "apart"], "the middle pair meets again")
+    desk.key("ctrl+shift+z")
+    settle("one nudge redone", lambda r: r["undo"] == "2")
+    desk.key("ctrl+z")
+    settle("and undone again", lambda r: r["undo"] == "1" and r["matched"] == "1")
+    r = set_width(desk, "10")
+    check_in_step(desk, r, notched, "with a 10 mm allowance typed while walking")
+    assert_that(r["walk"] == "2" and r["open_text"] == "2 of 3 open", "the walk stays at its pair as the allowance is set")
+    desk.key("bracketright")
+    settle("the allowance nudged wider", lambda r: r["allowance"] == "11.000")
+
+    # An allowance too wide for any cut line to pass the notches: no pair has
+    # marks to check, the panel grows a note above the list, and the row of
+    # the pair the walk is at is still on show, wherever the walk goes.
+    r = set_width(desk, "70")
+    assert_that(all(r[f"pair{k}.state"] == "unmarked" for k in range(3)) and r["panel_cut_note"] != "",
+                "at 70 mm no pair has both its marks")
+    check_in_step(desk, r, notched, "with no cut line passing the notches")
+    assert_that(r["open_text"] == "3 of 3 open", "pairs with no mark to check count as open")
+    for keys, lands in (("Home", "0"), ("n", "1"), ("n", "2"), ("shift+n", "1"), ("End", "2")):
+        desk.key(keys)
+        settle(f"{keys} with the note above the list", lambda r: r["walk"] == lands)
+    r = set_width(desk, "0")
+    check_in_step(desk, r, notched, "with the allowance taken off again")
+
+    # An edge dragged away: all three keep up while it moves, and after.
+    desk.key("Home")
+    r = settle("walk back at the first pair", lambda r: r["walk"] == "0")
+    grip = tuple(map(int, r["piece1.ends_screen"].split(",")[2:]))
+    desk.drag(grip, (grip[0] + 60, grip[1] - 25), release=False)
+    r = desk.wait("the bag on its way", lambda r: r["dragging"] == "1" and r["pair1.state"] == "apart")
+    time.sleep(0.35)
+    r = read_report(desk.report_path)
+    assert_that(r["open_text"] == "3 of 3 open" and r["walk"] == "0", "the count follows the edge while it is dragged")
+    check_in_step(desk, r, notched, "in the middle of a drag")
+    desk.xdo("mouseup", 1)
+    settle("the bag let go", lambda r: r["dragging"] == "0" and r["matched"] == "0")
+    desk.key("ctrl+z")
+    r = settle("the drag undone", lambda r: r["matched"] == "1")
+    assert_that(r["open_text"] == "2 of 3 open", "two pairs are open again")
+    desk.key("h")
+    settle("an edge turned over while walking", lambda r: r["piece0.flipped"] != r["piece1.flipped"])
+    desk.key("ctrl+z")
+    settle("and turned back", lambda r: r["piece0.flipped"] == r["piece1.flipped"] and r["matched"] == "1")
+
+    # The walk over: no marker, no lit row, the count as it was.
+    desk.key("Escape")
+    r = settle("the walk ended", lambda r: r["walk"] == "-1")
+    assert_that(r["open_text"] == "2 of 3 open", "the count stays when the walk ends")
+    close(app, desk, "keyboard")
+
+
 def assert_that(condition, what):
     if not condition:
         raise Failure(f"{what}: failed")
@@ -1149,6 +1907,12 @@ def main():
     shutil.copy(FIXTURE, third_copy)
     mirrored_copy = os.path.join(tmp, "pocket-mirrored-copy.json")
     shutil.copy(MIRRORED, mirrored_copy)
+    fifth_copy = os.path.join(tmp, "pocket-copy-5.json")
+    shutil.copy(FIXTURE, fifth_copy)
+    notched_copy = os.path.join(tmp, "pocket-notches-copy.json")
+    shutil.copy(NOTCHED, notched_copy)
+    fourth_copy = os.path.join(tmp, "pocket-copy-4.json")
+    shutil.copy(FIXTURE, fourth_copy)
     xvfb = None
     apps = []
     read_fd, write_fd = os.pipe()
@@ -1210,6 +1974,14 @@ def main():
         check_badge(launch, close, third_copy, turn_over=False)
         check_badge(launch, close, mirrored_copy, turn_over=True)
         print("gui-test: the matched badge keeps off the cut lines on either side of the seam and stays on the desk")
+        check_walk(launch, close, fourth_copy)
+        print("gui-test: the seam walk steps from notch pair to notch pair by key and by tick, lights the pair "
+              "and shows its gap, edges and cut lines untouched; N and Next open jump to the pairs still open, "
+              "counted beside the strip; the panel lists the pairs and a click on a row walks to it; "
+              "each open pair has a red stretch between its marks, under the cut line")
+        check_walk_in_step(launch, close, fifth_copy, notched_copy)
+        print("gui-test: a pattern opened and walked to its first open pair keeps the strip, the list and the "
+              "count in step through steps, undo, the allowance, a drag and a flip")
         return 0
     except (Failure, subprocess.SubprocessError) as e:
         print(f"gui-test: FAILED - {e}", file=sys.stderr)
