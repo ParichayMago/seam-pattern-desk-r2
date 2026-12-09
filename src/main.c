@@ -1,5 +1,6 @@
-/* Seam Pattern Desk: lay two seam edges on a desk, drag them together and
-   match their notches. GTK 3 front end over the model in pattern.c. */
+/* Seam Pattern Desk: lay two seam edges on a desk, drag them together, match
+   their notches and give the seam an allowance. GTK 3 front end over the
+   model in pattern.c. */
 #include <glib-unix.h>
 #include <gtk/gtk.h>
 #include <math.h>
@@ -23,13 +24,38 @@
 #define MATCH_RING_PX 13.0
 #define UNDO_LIMIT 200
 #define SAVE_DELAY_MS 400  /* quiet time after a move before the layout is written */
+#define CUT_DASH_PX 6.0    /* length of the cut line's dashes, and of the gaps between them */
+#define SEAM_DASH_PX 8.0   /* length of the dashes of the seam's one cut line; its gaps are CUT_DASH_PX */
+#define CUT_TICK_PX 11.0   /* length of the notch mark on the cut line */
+#define GAP_BAND_PX 11.0   /* width of the band marking seam with no cut line beside it */
+#define GAP_BAR_PX 9.0     /* half the length of the bars closing the band's ends */
+#define BADGE_STEP_PX 8.0  /* how far the matched badge moves out at a time to find room */
+#define BADGE_STEPS 20     /* and how many times it will */
+#define BADGE_TURN_PX 12.0 /* a twenty-fourth of a turn off its side costs the badge as much as this far out */
+#define BADGE_LEADER_PX 50.0 /* further than this from the notch, the badge is joined to it by a line */
 
 typedef enum { DRAG_NONE, DRAG_PIECE, DRAG_PAN } DragKind;
 
 typedef struct {
     Vec off[PIECE_COUNT];
     gboolean flipped[PIECE_COUNT];
+    double allowance;
+    gboolean swapped;
 } Layout;
+
+/* Both cut lines as last worked out, and what they were worked out from;
+   and the one cut line the two make when the pieces lie as one seam, which
+   also depends on where the pieces are. */
+typedef struct {
+    gboolean valid;
+    double allowance;
+    gboolean swapped;
+    gboolean flipped[PIECE_COUNT];
+    CutLine line[PIECE_COUNT];
+    gboolean seam_valid, one_seam;
+    Vec off[PIECE_COUNT];
+    CutLine seam;
+} CutCache;
 
 typedef struct {
     GtkWidget *name;
@@ -49,6 +75,11 @@ typedef struct {
     double scale; /* px per mm */
     Vec origin;   /* desk position at the canvas's top-left corner */
     gboolean auto_fit; /* refit when the window is resized, until the user pans or zooms */
+    /* Set once the view has been refitted to keep wide cut lines on show,
+       with that view and the one it replaced. */
+    gboolean refitted;
+    double refit_scale, base_scale;
+    Vec refit_origin, base_origin;
     int canvas_w, canvas_h;
 
     DragKind drag;
@@ -60,6 +91,10 @@ typedef struct {
     gboolean drag_snapped;
 
     GArray *undo, *redo;
+    /* The newest undo step is a width still being typed into the panel, so
+       further typing belongs to that same step. */
+    gboolean typing_run;
+    CutCache cut;
 
     SavedLayout saved; /* what the layout store holds for this pattern */
     guint save_timer;
@@ -71,6 +106,8 @@ typedef struct {
     PiecePanel panel[PIECE_COUNT];
     GtkWidget *match_status, *gap_x, *gap_y;
     GtkWidget *diff_caption, *diff_before, *diff_after, *diff_total;
+    GtkWidget *allow_entry, *allow_minus, *allow_plus, *allow_shown, *allow_note, *allow_swap;
+    gboolean filling_entry; /* the width box is being filled in by the desk, not typed into */
 
     const char *cursor; /* name of the cursor currently shown over the desk */
     char *report_path;
@@ -83,9 +120,83 @@ static const double PIECE_RGB[PIECE_COUNT][3] = {
 static const char *PIECE_HEX[PIECE_COUNT] = { "#1d5fa6", "#cc5117" };
 static const double MATCH_RGB[3] = { 0.102, 0.498, 0.271 };
 static const double PAPER_RGB[3] = { 0.969, 0.957, 0.925 };
+/* Marks seam that has no cut line beside it; unlike either edge's colour. */
+static const double GAP_RGB[3] = { 0.780, 0.110, 0.420 };
+/* The seam's one cut line belongs to both pieces, so takes neither's colour. */
+static const double SEAM_RGB[3] = { 0.130, 0.150, 0.200 };
+static const char *GAP_HEX = "#c71c6b";
+
+/* Where the "Notches matched" badge is drawn on the canvas. */
+typedef struct {
+    double x, y, w, h;
+    gboolean leader; /* too far from the notch to read as its label: joined to it by a line */
+    Vec from, to;
+} Badge;
 
 static void update_all(App *a);
+static gboolean match_badge(App *a, Badge *out);
 static void update_hint(App *a);
+
+/* ---- cut lines ----------------------------------------------------------- */
+
+/* Piece i's cut line. It is worked out again only when the allowance, its
+   side or which pieces are turned over has changed: it is kept relative to
+   its piece, so dragging an edge takes the line along as it is. */
+static const CutLine *cut_line(App *a, int i)
+{
+    CutCache *c = &a->cut;
+    const Pattern *p = &a->pat;
+    gboolean stale = !c->valid || c->allowance != p->allowance || c->swapped != p->allowance_swapped;
+    for (int k = 0; k < PIECE_COUNT; k++)
+        stale = stale || c->flipped[k] != p->piece[k].flipped;
+    if (stale) {
+        for (int k = 0; k < PIECE_COUNT; k++) {
+            cut_line_free(&c->line[k]);
+            pattern_cut_line(p, k, &c->line[k]);
+            c->flipped[k] = p->piece[k].flipped;
+        }
+        c->allowance = p->allowance;
+        c->swapped = p->allowance_swapped;
+        c->valid = TRUE;
+        c->seam_valid = FALSE;
+    }
+    return &c->line[i];
+}
+
+/* The one cut line of the seam, in desk positions, while the notches are
+   matched and the edges lie along each other; NULL while each edge has its
+   own cut line. */
+static const CutLine *seam_line(App *a)
+{
+    CutCache *c = &a->cut;
+    const Pattern *p = &a->pat;
+    cut_line(a, 0);
+    for (int k = 0; k < PIECE_COUNT; k++)
+        if (c->off[k].x != p->piece[k].offset.x || c->off[k].y != p->piece[k].offset.y)
+            c->seam_valid = FALSE;
+    if (!c->seam_valid) {
+        cut_line_free(&c->seam);
+        c->one_seam = pattern_seam_cut_line(p, c->line, &c->seam);
+        for (int k = 0; k < PIECE_COUNT; k++)
+            c->off[k] = p->piece[k].offset;
+        c->seam_valid = TRUE;
+    }
+    return c->one_seam ? &c->seam : NULL;
+}
+
+/* Desk bounds of piece i together with its cut line. */
+static void piece_extent(App *a, int i, Vec *lo, Vec *hi)
+{
+    const Piece *pc = &a->pat.piece[i];
+    const CutLine *c = cut_line(a, i);
+    piece_bounds(pc, lo, hi);
+    for (int k = 0; k < c->n; k++) {
+        lo->x = fmin(lo->x, c->pts[k].x + pc->offset.x);
+        lo->y = fmin(lo->y, c->pts[k].y + pc->offset.y);
+        hi->x = fmax(hi->x, c->pts[k].x + pc->offset.x);
+        hi->y = fmax(hi->y, c->pts[k].y + pc->offset.y);
+    }
+}
 
 /* ---- view ---------------------------------------------------------------- */
 
@@ -112,7 +223,13 @@ static void fit_view(App *a)
     double pad_l = RULER_W + 48.0, pad_t = RULER_H + 60.0, pad_r = 48.0, pad_b = 48.0;
     double aw = fmax(w - pad_l - pad_r, 60.0), ah = fmax(h - pad_t - pad_b, 60.0);
     Vec lo, hi;
-    pattern_bounds(&a->pat, &lo, &hi);
+    piece_extent(a, 0, &lo, &hi);
+    for (int i = 1; i < PIECE_COUNT; i++) {
+        Vec plo, phi;
+        piece_extent(a, i, &plo, &phi);
+        lo = (Vec){ fmin(lo.x, plo.x), fmin(lo.y, plo.y) };
+        hi = (Vec){ fmax(hi.x, phi.x), fmax(hi.y, phi.y) };
+    }
     double bw = fmax(hi.x - lo.x, 1e-6), bh = fmax(hi.y - lo.y, 1e-6);
     a->scale = CLAMP(fmin(aw / bw, ah / bh), MIN_SCALE, MAX_SCALE);
     a->origin.x = lo.x - (pad_l + (aw - bw * a->scale) / 2.0) / a->scale;
@@ -135,14 +252,93 @@ static void zoom_centre(App *a, double factor)
             gtk_widget_get_allocated_height(a->canvas) / 2.0);
 }
 
-static gboolean piece_in_view(const App *a, int i)
+/* Where piece i's notch mark on its cut line starts and stops on the canvas.
+   False when the cut line does not pass the notch, or passes so close to it
+   on the screen that the notch's own mark is in the way. */
+static gboolean cut_notch_px(App *a, int i, Vec *from, Vec *to)
+{
+    const Piece *pc = &a->pat.piece[i];
+    const CutLine *seam = seam_line(a);
+    Vec at, tick;
+    if (seam) {
+        if (!pattern_seam_notch(&a->pat, i, seam, &at, &tick))
+            return FALSE;
+    } else {
+        if (!pattern_cut_notch(&a->pat, i, cut_line(a, i), &at, &tick))
+            return FALSE;
+        at = (Vec){ at.x + pc->offset.x, at.y + pc->offset.y };
+    }
+    Vec start = to_px(a, at);
+    Vec notch = to_px(a, piece_notch(pc));
+    double len = CUT_TICK_PX;
+    /* A mark pointing back at the notch stops short of the notch's dot. */
+    if ((notch.x - start.x) * tick.x + (notch.y - start.y) * tick.y > 0.0)
+        len = fmin(len, hypot(notch.x - start.x, notch.y - start.y) - NOTCH_DOT_PX - 3.0);
+    if (len < 3.0)
+        return FALSE;
+    *from = start;
+    *to = (Vec){ start.x + tick.x * len, start.y + tick.y * len };
+    return TRUE;
+}
+
+/* Whether piece i and its cut line are wholly on show. */
+static gboolean piece_in_view(App *a, int i)
 {
     Vec lo, hi;
-    piece_bounds(&a->pat.piece[i], &lo, &hi);
+    piece_extent(a, i, &lo, &hi);
     Vec a0 = to_px(a, lo), a1 = to_px(a, hi);
     return a0.x >= RULER_W && a0.y >= RULER_H &&
            a1.x <= gtk_widget_get_allocated_width(a->canvas) &&
            a1.y <= gtk_widget_get_allocated_height(a->canvas);
+}
+
+static gboolean all_in_view(App *a)
+{
+    for (int i = 0; i < PIECE_COUNT; i++)
+        if (!piece_in_view(a, i))
+            return FALSE;
+    return TRUE;
+}
+
+/* After the allowance or its side has changed: keeps the cut lines on show in
+   a view the user has not set up themselves. The view is refitted only when
+   the change takes them out of it, and goes back to exactly what it was once
+   they fit there again, so the edges stay put on the screen while a width of
+   ordinary size is typed or nudged. `was_shown` says whether everything was
+   on show before the change. */
+static void follow_cut_lines(App *a, gboolean was_shown)
+{
+    if (!a->auto_fit)
+        return;
+    gboolean ours = a->refitted && a->scale == a->refit_scale && a->origin.x == a->refit_origin.x &&
+                    a->origin.y == a->refit_origin.y;
+    gboolean shown = all_in_view(a);
+    double scale = a->scale;
+    Vec origin = a->origin;
+    if (ours) {
+        a->scale = a->base_scale;
+        a->origin = a->base_origin;
+        if (all_in_view(a)) {
+            a->refitted = FALSE;
+            return;
+        }
+        /* Not back to the earlier view yet, but close in when the cut lines
+           have drawn in a good deal. */
+        fit_view(a);
+        if (shown && a->scale < scale * 1.25) {
+            a->scale = scale;
+            a->origin = origin;
+        }
+    } else if (was_shown && !shown) {
+        a->base_scale = scale;
+        a->base_origin = origin;
+        fit_view(a);
+    } else {
+        return;
+    }
+    a->refitted = TRUE;
+    a->refit_scale = a->scale;
+    a->refit_origin = a->origin;
 }
 
 /* ---- layout history ------------------------------------------------------ */
@@ -154,6 +350,8 @@ static Layout get_layout(const App *a)
         l.off[i] = a->pat.piece[i].offset;
         l.flipped[i] = a->pat.piece[i].flipped;
     }
+    l.allowance = a->pat.allowance;
+    l.swapped = a->pat.allowance_swapped;
     return l;
 }
 
@@ -163,6 +361,8 @@ static void set_layout(App *a, Layout l)
         a->pat.piece[i].offset = l.off[i];
         a->pat.piece[i].flipped = l.flipped[i];
     }
+    a->pat.allowance = l.allowance;
+    a->pat.allowance_swapped = l.swapped;
 }
 
 static gboolean layout_equal(Layout x, Layout y)
@@ -170,7 +370,7 @@ static gboolean layout_equal(Layout x, Layout y)
     for (int i = 0; i < PIECE_COUNT; i++)
         if (x.off[i].x != y.off[i].x || x.off[i].y != y.off[i].y || x.flipped[i] != y.flipped[i])
             return FALSE;
-    return TRUE;
+    return x.allowance == y.allowance && x.swapped == y.swapped;
 }
 
 /* Records `before` as an undo step if the layout has moved on from it. */
@@ -178,6 +378,7 @@ static void history_commit(App *a, Layout before)
 {
     if (layout_equal(before, get_layout(a)))
         return;
+    a->typing_run = FALSE;
     g_array_append_val(a->undo, before);
     if (a->undo->len > UNDO_LIMIT)
         g_array_remove_index(a->undo, 0);
@@ -190,9 +391,13 @@ static void history_step(App *a, GArray *from, GArray *to)
         return;
     Layout current = get_layout(a);
     Layout target = g_array_index(from, Layout, from->len - 1);
+    gboolean shown = all_in_view(a);
     g_array_set_size(from, from->len - 1);
     g_array_append_val(to, current);
     set_layout(a, target);
+    a->typing_run = FALSE;
+    if (current.allowance != target.allowance || current.swapped != target.swapped)
+        follow_cut_lines(a, shown);
     update_all(a);
 }
 
@@ -206,6 +411,8 @@ static SavedLayout current_layout(const App *a)
         s.flipped[i] = a->pat.piece[i].flipped;
     }
     s.selected = a->selected;
+    s.allowance = a->pat.allowance;
+    s.allowance_swapped = a->pat.allowance_swapped;
     return s;
 }
 
@@ -216,7 +423,8 @@ static gboolean layout_is_saved(const App *a)
         if (now.offset[i].x != a->saved.offset[i].x || now.offset[i].y != a->saved.offset[i].y ||
             now.flipped[i] != a->saved.flipped[i])
             return FALSE;
-    return now.selected == a->saved.selected;
+    return now.selected == a->saved.selected && now.allowance == a->saved.allowance &&
+           now.allowance_swapped == a->saved.allowance_swapped;
 }
 
 /* Writes the layout out now if it has changed since it was last stored. */
@@ -284,11 +492,14 @@ static void act_flip(App *a)
     if (!can_edit(a))
         return;
     Layout before = get_layout(a);
+    gboolean other_shown = piece_in_view(a, 1 - a->selected);
     pattern_flip(&a->pat, a->selected);
     history_commit(a, before);
-    /* Turning over swings the edge to the other side of its notch; follow it
-       if that takes it out of a view the user has not set up themselves. */
-    if (a->auto_fit && !piece_in_view(a, a->selected))
+    /* Turning over swings the edge to the other side of its notch, and can
+       take the other edge's cut line across to its other side; follow them
+       if that takes either out of a view the user has not set up themselves. */
+    if (a->auto_fit &&
+        (!piece_in_view(a, a->selected) || (other_shown && !piece_in_view(a, 1 - a->selected))))
         fit_view(a);
     update_all(a);
 }
@@ -337,6 +548,51 @@ static void act_nudge(App *a, double dx, double dy)
     update_all(a);
 }
 
+/* Sets the seam allowance. `typing` says the width comes from the panel's
+   box as it is being typed: all of one visit to the box is a single undo step. */
+static void act_set_allowance(App *a, double mm, gboolean typing)
+{
+    if (!can_edit(a))
+        return;
+    Layout before = get_layout(a);
+    gboolean shown = all_in_view(a);
+    pattern_set_allowance(&a->pat, mm);
+    if (a->pat.allowance == before.allowance)
+        return;
+    if (typing && a->typing_run && a->undo->len > 0) {
+        g_array_set_size(a->redo, 0);
+        /* Typed back to the width the visit began with: nothing to undo. */
+        if (layout_equal(g_array_index(a->undo, Layout, a->undo->len - 1), get_layout(a))) {
+            g_array_set_size(a->undo, a->undo->len - 1);
+            a->typing_run = FALSE;
+        }
+    } else {
+        history_commit(a, before);
+        a->typing_run = typing;
+    }
+    follow_cut_lines(a, shown);
+    update_all(a);
+}
+
+static void act_nudge_allowance(App *a, double by)
+{
+    if (!can_edit(a))
+        return;
+    act_set_allowance(a, round((a->pat.allowance + by) * 10.0) / 10.0, FALSE);
+}
+
+static void act_swap_side(App *a)
+{
+    if (!can_edit(a) || a->pat.allowance <= 0.0)
+        return;
+    Layout before = get_layout(a);
+    gboolean shown = all_in_view(a);
+    a->pat.allowance_swapped = !a->pat.allowance_swapped;
+    history_commit(a, before);
+    follow_cut_lines(a, shown);
+    update_all(a);
+}
+
 static void act_select(App *a, int piece)
 {
     if (!can_edit(a) || piece == a->selected)
@@ -371,6 +627,8 @@ static gboolean load_pattern(App *a, const char *path, char **err)
     if (a->loaded)
         pattern_free(&a->pat);
     a->pat = fresh;
+    a->cut.valid = FALSE;
+    a->typing_run = FALSE;
     a->loaded = TRUE;
     g_free(a->path);
     a->path = g_strdup(path);
@@ -385,6 +643,8 @@ static gboolean load_pattern(App *a, const char *path, char **err)
             a->pat.piece[i].flipped = kept.flipped[i];
         }
         a->selected = kept.selected;
+        pattern_set_allowance(&a->pat, kept.allowance);
+        a->pat.allowance_swapped = kept.allowance_swapped;
     }
     a->saved = current_layout(a);
     a->hover = -1;
@@ -473,6 +733,114 @@ static void set_class(GtkWidget *w, const char *name, gboolean on)
         gtk_style_context_remove_class(sc, name);
 }
 
+/* Reads a width typed into the panel: a plain number of millimetres with a
+   point or a comma, optionally followed by "mm". Widths beyond what the desk
+   draws count as the widest it does. */
+static gboolean parse_width(const char *text, double *mm)
+{
+    char *copy = g_strstrip(g_strdup(text));
+    if (g_str_has_suffix(copy, "mm"))
+        copy[strlen(copy) - 2] = '\0';
+    g_strchomp(copy);
+    g_strdelimit(copy, ",", '.');
+    gboolean ok = copy[0] != '\0' && strspn(copy, "0123456789.") == strlen(copy);
+    if (ok) {
+        char *end = NULL;
+        double value = g_ascii_strtod(copy, &end);
+        ok = end != copy && *end == '\0' && isfinite(value);
+        if (ok)
+            *mm = fmin(round(value * 10.0) / 10.0, MAX_ALLOWANCE_MM);
+    }
+    g_free(copy);
+    return ok;
+}
+
+/* The note under the cut line figure; it takes up no room when there is
+   nothing to say. */
+static void set_cut_note(App *a, const char *text)
+{
+    gtk_label_set_text(GTK_LABEL(a->allow_note), text);
+    gtk_widget_set_visible(a->allow_note, text[0] != '\0');
+}
+
+/* Makes the width box show the allowance. While a width is being typed the
+   box is left as typed for as long as it says what the desk holds, unless
+   `tidy` asks for it to be written out in full. */
+static void show_width(App *a, gboolean tidy)
+{
+    GtkEntry *entry = GTK_ENTRY(a->allow_entry);
+    const char *text = gtk_entry_get_text(entry);
+    char want[32] = "";
+    if (a->loaded) {
+        double typed;
+        if (!tidy && gtk_widget_has_focus(a->allow_entry) && parse_width(text, &typed) &&
+            typed == a->pat.allowance)
+            return;
+        g_snprintf(want, sizeof want, "%.1f", a->pat.allowance);
+    }
+    if (strcmp(text, want) != 0) {
+        a->filling_entry = TRUE;
+        gtk_entry_set_text(entry, want);
+        gtk_editable_set_position(GTK_EDITABLE(entry), -1);
+        a->filling_entry = FALSE;
+    }
+}
+
+static void update_allowance_panel(App *a)
+{
+    show_width(a, FALSE);
+    if (!a->loaded) {
+        gtk_label_set_text(GTK_LABEL(a->allow_shown), "\u2013");
+        set_cut_note(a, "");
+        return;
+    }
+    if (a->pat.allowance <= 0.0) {
+        gtk_label_set_text(GTK_LABEL(a->allow_shown), "none");
+        set_cut_note(a, "Set a width to draw the cut lines.");
+        return;
+    }
+    char buf[64];
+    g_snprintf(buf, sizeof buf, "%.1f mm from the seam", a->pat.allowance);
+    gtk_label_set_text(GTK_LABEL(a->allow_shown), buf);
+
+    /* Where an edge curves too tightly for its cut line to follow, say which
+       stretches of it are left without one; the desk marks the same stretches. */
+    GString *note = g_string_new(NULL);
+    for (int i = 0; i < PIECE_COUNT; i++) {
+        const Piece *pc = &a->pat.piece[i];
+        const CutLine *c = cut_line(a, i);
+        if (c->gaps == 0)
+            continue;
+        if (note->len == 0)
+            g_string_append_printf(note,
+                                   "<span foreground=\"%s\">\u25AC</span> No cut line fits beside "
+                                   "the marked seam; trim there by hand:",
+                                   GAP_HEX);
+        char *name = g_markup_escape_text(pc->name, -1);
+        g_string_append_printf(note, "\n<b>%s:</b> ", name);
+        g_free(name);
+        for (int g = 0; g < c->gaps && g < 3; g++) {
+            Stretch gap = c->gap[g];
+            gboolean from_start = gap.from < 0.05, to_end = gap.to > pc->len_total - 0.05;
+            if (g)
+                g_string_append(note, ", ");
+            if (from_start && to_end)
+                g_string_append(note, "the whole seam");
+            else if (from_start)
+                g_string_append_printf(note, "the first %.1f mm", gap.to);
+            else if (to_end)
+                g_string_append_printf(note, "the last %.1f mm", pc->len_total - gap.from);
+            else
+                g_string_append_printf(note, "%.1f to %.1f mm from the start", gap.from, gap.to);
+        }
+        if (c->gaps > 3)
+            g_string_append_printf(note, " and %d more", c->gaps - 3);
+    }
+    gtk_label_set_markup(GTK_LABEL(a->allow_note), note->str);
+    gtk_widget_set_visible(a->allow_note, note->len > 0);
+    g_string_free(note, TRUE);
+}
+
 static void update_panel(App *a)
 {
     static const char *const blank = "\u2013";
@@ -504,6 +872,8 @@ static void update_panel(App *a)
         set_mm(pp->before, pc->len_before);
         set_mm(pp->after, pc->len_after);
     }
+
+    update_allowance_panel(a);
 
     set_class(a->match_status, "match-ok", matched);
     if (!a->loaded) {
@@ -560,6 +930,15 @@ static void update_hint(App *a)
     g_free(problem);
 }
 
+/* Adds "key=x,y", the screen position of the middle of a panel control. */
+static void report_control(App *a, GString *s, const char *key, GtkWidget *w, int ox, int oy)
+{
+    int x = 0, y = 0;
+    if (gtk_widget_translate_coordinates(w, a->window, gtk_widget_get_allocated_width(w) / 2,
+                                         gtk_widget_get_allocated_height(w) / 2, &x, &y))
+        g_string_append_printf(s, "%s=%d,%d\n", key, ox + x, oy + y);
+}
+
 static void write_report(App *a)
 {
     if (!a->report_path)
@@ -570,6 +949,16 @@ static void write_report(App *a)
     gtk_widget_translate_coordinates(a->canvas, a->window, 0, 0, &cx, &cy);
     if (gtk_widget_get_window(a->window))
         gdk_window_get_origin(gtk_widget_get_window(a->window), &ox, &oy);
+    report_control(a, s, "width_box", a->allow_entry, ox, oy);
+    report_control(a, s, "width_minus", a->allow_minus, ox, oy);
+    report_control(a, s, "width_plus", a->allow_plus, ox, oy);
+    report_control(a, s, "swap_side", a->allow_swap, ox, oy);
+    g_string_append_printf(s, "width_box_text=%s\n", gtk_entry_get_text(GTK_ENTRY(a->allow_entry)));
+    g_string_append_printf(s, "width_box_focus=%d\n", gtk_widget_has_focus(a->allow_entry));
+    g_string_append_printf(s, "panel_cut_line=%s\n", gtk_label_get_text(GTK_LABEL(a->allow_shown)));
+    char *note = g_strdup(gtk_label_get_text(GTK_LABEL(a->allow_note)));
+    g_string_append_printf(s, "panel_cut_note=%s\n", g_strdelimit(note, "\n", '/'));
+    g_free(note);
 
     g_string_append_printf(s, "loaded=%d\n", a->loaded);
     g_string_append_printf(s, "canvas=%d,%d,%d,%d\n", ox + cx, oy + cy,
@@ -581,6 +970,13 @@ static void write_report(App *a)
         g_string_append_printf(s, "selected=%d\n", a->selected);
         g_string_append_printf(s, "dragging=%d\n", a->drag == DRAG_PIECE);
         g_string_append_printf(s, "matched=%d\n", pattern_matched(&a->pat));
+        Badge badge;
+        if (match_badge(a, &badge)) {
+            int left = (int)floor(badge.x), top = (int)floor(badge.y);
+            g_string_append_printf(s, "badge=%d,%d,%d,%d\n", ox + cx + left, oy + cy + top,
+                                   (int)ceil(badge.x + badge.w) - left, (int)ceil(badge.y + badge.h) - top);
+            g_string_append_printf(s, "badge_leader=%d\n", badge.leader);
+        }
         g_string_append_printf(
             s, "notch_gap=%s\n",
             g_ascii_formatd(num, sizeof num, "%.3f", pattern_notch_gap(&a->pat)));
@@ -598,7 +994,104 @@ static void write_report(App *a)
             g_string_append_printf(s, "piece%d.ends_screen=%d,%d,%d,%d\n", i,
                                    ox + cx + (int)lround(first.x), oy + cy + (int)lround(first.y),
                                    ox + cx + (int)lround(last.x), oy + cy + (int)lround(last.y));
+            /* The edge's whole course, for edges short enough to list. */
+            if (pc->n <= 64) {
+                g_string_append_printf(s, "piece%d.path=", i);
+                for (int k = 0; k < pc->n; k++) {
+                    Vec at = to_px(a, piece_point(pc, k));
+                    g_string_append_printf(s, "%s%d,%d", k ? ";" : "", ox + cx + (int)lround(at.x),
+                                           oy + cy + (int)lround(at.y));
+                }
+                g_string_append_c(s, '\n');
+            }
+            /* The cut line: where it starts, passes the notch and stops. */
+            const CutLine *c = cut_line(a, i);
+            g_string_append_printf(s, "piece%d.cut_runs=%d\n", i, c->runs);
+            g_string_append_printf(s, "piece%d.cut_whole=%d\n", i, c->whole);
+            /* The stretches of edge with no cut line beside them: where along
+               the edge, and their course on the screen. */
+            if (c->gaps > 0 && c->gaps <= 8 && pc->n <= 64) {
+                Vec *pts = g_new(Vec, pc->n + 2);
+                g_string_append_printf(s, "piece%d.gaps=", i);
+                for (int g = 0; g < c->gaps; g++) {
+                    g_string_append_printf(s, "%s%s", g ? ";" : "",
+                                           g_ascii_formatd(num, sizeof num, "%.3f", c->gap[g].from));
+                    g_string_append_printf(s, "-%s",
+                                           g_ascii_formatd(num, sizeof num, "%.3f", c->gap[g].to));
+                }
+                g_string_append_printf(s, "\npiece%d.gaps_screen=", i);
+                for (int g = 0; g < c->gaps; g++) {
+                    int count = piece_stretch(pc, c->gap[g].from, c->gap[g].to, pts, pc->n + 2);
+                    for (int k = 0; k < count; k++) {
+                        Vec at = to_px(a, pts[k]);
+                        g_string_append_printf(s, "%s%d,%d", k ? ";" : g ? "|" : "",
+                                               ox + cx + (int)lround(at.x), oy + cy + (int)lround(at.y));
+                    }
+                }
+                g_string_append_c(s, '\n');
+                g_free(pts);
+            }
+            if (c->n) {
+                Vec local = { pc->pts[pc->notch].x, pc->pts[pc->notch].y }, by = local;
+                double away = cut_line_closest(c, local, &by, NULL, NULL);
+                Vec begin = to_px(a, (Vec){ c->pts[0].x + pc->offset.x, c->pts[0].y + pc->offset.y });
+                Vec mid = to_px(a, (Vec){ by.x + pc->offset.x, by.y + pc->offset.y });
+                Vec stop = to_px(a, (Vec){ c->pts[c->n - 1].x + pc->offset.x,
+                                           c->pts[c->n - 1].y + pc->offset.y });
+                g_string_append_printf(
+                    s, "piece%d.cut_screen=%d,%d,%d,%d,%d,%d\n", i,
+                    ox + cx + (int)lround(begin.x), oy + cy + (int)lround(begin.y),
+                    ox + cx + (int)lround(mid.x), oy + cy + (int)lround(mid.y),
+                    ox + cx + (int)lround(stop.x), oy + cy + (int)lround(stop.y));
+                /* The notch mark on it: where it starts and stops. */
+                Vec from, to;
+                if (cut_notch_px(a, i, &from, &to)) {
+                    g_string_append_printf(s, "piece%d.cut_notch=%s", i,
+                                           g_ascii_formatd(num, sizeof num, "%.2f", ox + cx + from.x));
+                    g_string_append_printf(s, ",%s",
+                                           g_ascii_formatd(num, sizeof num, "%.2f", oy + cy + from.y));
+                    g_string_append_printf(s, ",%s",
+                                           g_ascii_formatd(num, sizeof num, "%.2f", ox + cx + to.x));
+                    g_string_append_printf(s, ",%s\n",
+                                           g_ascii_formatd(num, sizeof num, "%.2f", oy + cy + to.y));
+                }
+                /* Its whole course, for cut lines short enough to list. */
+                if (c->runs == 1 && c->n <= 64) {
+                    g_string_append_printf(s, "piece%d.cut_path=", i);
+                    for (int k = 0; k < c->n; k++) {
+                        Vec at = to_px(a, (Vec){ c->pts[k].x + pc->offset.x, c->pts[k].y + pc->offset.y });
+                        g_string_append_printf(s, "%s%d,%d", k ? ";" : "", ox + cx + (int)lround(at.x),
+                                               oy + cy + (int)lround(at.y));
+                    }
+                    g_string_append_c(s, '\n');
+                }
+                g_string_append_printf(s, "piece%d.cut_from_notch=%s\n", i,
+                                       g_ascii_formatd(num, sizeof num, "%.3f", away));
+                g_string_append_printf(
+                    s, "piece%d.cut_length=%s\n", i,
+                    g_ascii_formatd(num, sizeof num, "%.3f", cut_line_length(c)));
+            }
         }
+        /* The seam's one cut line, while there is one. */
+        const CutLine *seam = seam_line(a);
+        g_string_append_printf(s, "seam_cut=%d\n", seam != NULL);
+        if (seam) {
+            g_string_append_printf(s, "seam_cut_runs=%d\n", seam->runs);
+            g_string_append_printf(s, "seam_cut_length=%s\n",
+                                   g_ascii_formatd(num, sizeof num, "%.3f", cut_line_length(seam)));
+            if (seam->runs == 1 && seam->n <= 64) {
+                g_string_append(s, "seam_cut_path=");
+                for (int k = 0; k < seam->n; k++) {
+                    Vec at = to_px(a, seam->pts[k]);
+                    g_string_append_printf(s, "%s%d,%d", k ? ";" : "", ox + cx + (int)lround(at.x),
+                                           oy + cy + (int)lround(at.y));
+                }
+                g_string_append_c(s, '\n');
+            }
+        }
+        g_string_append_printf(s, "allowance=%s\n",
+                               g_ascii_formatd(num, sizeof num, "%.3f", a->pat.allowance));
+        g_string_append_printf(s, "allowance_swapped=%d\n", a->pat.allowance_swapped);
     }
     g_file_set_contents_full(a->report_path, s->str, (gssize)s->len,
                              G_FILE_SET_CONTENTS_CONSISTENT, 0644, NULL);
@@ -616,6 +1109,10 @@ static void update_all(App *a)
     gtk_widget_set_sensitive(a->btn_fit, a->loaded);
     gtk_widget_set_sensitive(a->btn_zoom_out, a->loaded && a->scale > MIN_SCALE);
     gtk_widget_set_sensitive(a->btn_zoom_in, a->loaded && a->scale < MAX_SCALE);
+    gtk_widget_set_sensitive(a->allow_entry, a->loaded);
+    gtk_widget_set_sensitive(a->allow_minus, idle && a->pat.allowance > 0.0);
+    gtk_widget_set_sensitive(a->allow_plus, idle && a->pat.allowance < MAX_ALLOWANCE_MM);
+    gtk_widget_set_sensitive(a->allow_swap, idle && a->pat.allowance > 0.0);
     update_panel(a);
     update_hint(a);
     gtk_widget_queue_draw(a->canvas);
@@ -832,6 +1329,132 @@ static void draw_edge(App *a, cairo_t *cr, int i)
     cairo_stroke(cr);
 }
 
+/* The cut line: dashes in the piece's colour, one seam allowance from its
+   edge. The dashes are laid out from where the line passes the notch, and the
+   second piece's fall in the first piece's gaps, so that where the two cut
+   lines lie on top of each other both colours still show. */
+static void draw_cut_line(App *a, cairo_t *cr, int i)
+{
+    const Piece *pc = &a->pat.piece[i];
+    const CutLine *c = cut_line(a, i);
+    if (c->n == 0)
+        return;
+    static const double dash[] = { CUT_DASH_PX, CUT_DASH_PX };
+    int by_notch = -1;
+    double along = 0.0;
+    cut_line_closest(c, pc->pts[pc->notch], NULL, &by_notch, &along);
+
+    cairo_save(cr);
+    cairo_set_line_join(cr, CAIRO_LINE_JOIN_ROUND);
+    cairo_set_line_cap(cr, CAIRO_LINE_CAP_BUTT);
+    cairo_set_line_width(cr, 1.8);
+    set_rgb(cr, PIECE_RGB[i], 1.0);
+    for (int r = 0; r < c->runs; r++) {
+        cairo_new_path(cr);
+        for (int k = c->run_start[r]; k < c->run_start[r + 1]; k++) {
+            Vec p = to_px(a, (Vec){ c->pts[k].x + pc->offset.x, c->pts[k].y + pc->offset.y });
+            if (k > c->run_start[r])
+                cairo_line_to(cr, p.x, p.y);
+            else
+                cairo_move_to(cr, p.x, p.y);
+        }
+        double start = (i ? CUT_DASH_PX : 0.0) - (r == by_notch ? along * a->scale : 0.0);
+        cairo_set_dash(cr, dash, 2, fmod(start, 2 * CUT_DASH_PX) + 2 * CUT_DASH_PX);
+        cairo_stroke(cr);
+    }
+    cairo_restore(cr);
+}
+
+/* The seam's one cut line, drawn in place of the two pieces' own while they
+   lie as one seam: a single run of dashes in a colour of its own. */
+static void draw_seam_cut_line(App *a, cairo_t *cr, const CutLine *c)
+{
+    static const double dash[] = { SEAM_DASH_PX, CUT_DASH_PX };
+    cairo_save(cr);
+    cairo_set_line_join(cr, CAIRO_LINE_JOIN_ROUND);
+    cairo_set_line_cap(cr, CAIRO_LINE_CAP_BUTT);
+    cairo_set_line_width(cr, 1.8);
+    cairo_set_dash(cr, dash, 2, 0.0);
+    set_rgb(cr, SEAM_RGB, 1.0);
+    for (int r = 0; r < c->runs; r++) {
+        cairo_new_path(cr);
+        for (int k = c->run_start[r]; k < c->run_start[r + 1]; k++) {
+            Vec p = to_px(a, c->pts[k]);
+            if (k > c->run_start[r])
+                cairo_line_to(cr, p.x, p.y);
+            else
+                cairo_move_to(cr, p.x, p.y);
+        }
+        cairo_stroke(cr);
+    }
+    cairo_restore(cr);
+}
+
+/* Marks the stretches of piece i's edge that have no cut line beside them:
+   first (`bars` false) a broad band under the edge, then, once the edges are
+   drawn, a bar across each end of it to show exactly where it begins and stops. */
+static void draw_gaps(App *a, cairo_t *cr, int i, gboolean bars)
+{
+    const Piece *pc = &a->pat.piece[i];
+    const CutLine *c = cut_line(a, i);
+    if (c->gaps == 0)
+        return;
+    Vec *pts = g_new(Vec, pc->n + 2);
+    cairo_save(cr);
+    cairo_set_line_join(cr, CAIRO_LINE_JOIN_ROUND);
+    cairo_set_line_cap(cr, CAIRO_LINE_CAP_BUTT);
+    for (int g = 0; g < c->gaps; g++) {
+        int n = piece_stretch(pc, c->gap[g].from, c->gap[g].to, pts, pc->n + 2);
+        if (n < 2)
+            continue;
+        cairo_new_path(cr);
+        if (!bars) {
+            for (int k = 0; k < n; k++) {
+                Vec p = to_px(a, pts[k]);
+                if (k)
+                    cairo_line_to(cr, p.x, p.y);
+                else
+                    cairo_move_to(cr, p.x, p.y);
+            }
+            set_rgb(cr, GAP_RGB, 0.5);
+            cairo_set_line_width(cr, GAP_BAND_PX);
+        } else {
+            for (int end = 0; end < 2; end++) {
+                Vec at = to_px(a, pts[end ? n - 1 : 0]), next = to_px(a, pts[end ? n - 2 : 1]);
+                double len = hypot(next.x - at.x, next.y - at.y);
+                if (len == 0.0)
+                    continue;
+                double nx = -(next.y - at.y) / len, ny = (next.x - at.x) / len;
+                cairo_move_to(cr, at.x + nx * GAP_BAR_PX, at.y + ny * GAP_BAR_PX);
+                cairo_line_to(cr, at.x - nx * GAP_BAR_PX, at.y - ny * GAP_BAR_PX);
+            }
+            set_rgb(cr, GAP_RGB, 1.0);
+            cairo_set_line_width(cr, 2.4);
+        }
+        cairo_stroke(cr);
+    }
+    cairo_restore(cr);
+    g_free(pts);
+}
+
+/* The notch carried out to the cut line, where it is snipped once the piece
+   is trimmed: a small tick from the cut line, in line with the notch. The two
+   pieces' ticks take opposite sides of the cut line, so with the notches
+   matched they make one straight line and neither hides the other. */
+static void draw_cut_notch(App *a, cairo_t *cr, int i)
+{
+    Vec from, to;
+    if (!cut_notch_px(a, i, &from, &to))
+        return;
+    cairo_new_path(cr);
+    cairo_move_to(cr, from.x, from.y);
+    cairo_line_to(cr, to.x, to.y);
+    cairo_set_line_cap(cr, CAIRO_LINE_CAP_BUTT);
+    set_rgb(cr, PIECE_RGB[i], 1.0);
+    cairo_set_line_width(cr, 2.4);
+    cairo_stroke(cr);
+}
+
 /* Notch mark: half a dot and a tick square to the edge. The two pieces' marks
    lie on opposite sides of the edge, so when the notches meet the halves make
    one two-coloured dot and the ticks one straight line, and neither mark can
@@ -879,34 +1502,40 @@ static void draw_notch(App *a, cairo_t *cr, int i)
     cairo_stroke(cr);
 }
 
+/* Piece i's name as written on the desk, and where: `at` is the text's box. */
+static PangoLayout *name_layout(App *a, int i, const GdkRectangle *first, GdkRectangle *at)
+{
+    const Piece *pc = &a->pat.piece[i];
+    char *label = pc->flipped ? g_strdup_printf("%s (turned over)", pc->name) : g_strdup(pc->name);
+    PangoLayout *pl = text_layout(a, label, 1.0, i == a->selected);
+    g_free(label);
+    int tw, th;
+    pango_layout_set_width(pl, 260 * PANGO_SCALE);
+    pango_layout_set_ellipsize(pl, PANGO_ELLIPSIZE_END);
+    pango_layout_get_pixel_size(pl, &tw, &th);
+
+    Vec p = to_px(a, piece_point(pc, 0));
+    GdkRectangle r = { (int)p.x - 2, (int)(p.y - th - 14), tw + 4, th };
+    if (first && gdk_rectangle_intersect(first, &r, NULL)) {
+        /* The edges overlap: name this one at its far end instead. */
+        Vec q = to_px(a, piece_point(pc, pc->n - 1));
+        r.x = (int)q.x - 2;
+        r.y = (int)q.y + 14;
+    }
+    *at = r;
+    return pl;
+}
+
 static void draw_names(App *a, cairo_t *cr)
 {
-    GdkRectangle first = { 0, 0, 0, 0 };
+    GdkRectangle r[PIECE_COUNT];
     for (int i = 0; i < PIECE_COUNT; i++) {
-        const Piece *pc = &a->pat.piece[i];
-        char *label = pc->flipped ? g_strdup_printf("%s (turned over)", pc->name) : g_strdup(pc->name);
-        PangoLayout *pl = text_layout(a, label, 1.0, i == a->selected);
-        g_free(label);
-        int tw, th;
-        pango_layout_set_width(pl, 260 * PANGO_SCALE);
-        pango_layout_set_ellipsize(pl, PANGO_ELLIPSIZE_END);
-        pango_layout_get_pixel_size(pl, &tw, &th);
-
-        Vec p = to_px(a, piece_point(pc, 0));
-        GdkRectangle r = { (int)p.x - 2, (int)(p.y - th - 14), tw + 4, th };
-        if (i == 0) {
-            first = r;
-        } else if (gdk_rectangle_intersect(&first, &r, NULL)) {
-            /* The edges overlap: name this one at its far end instead. */
-            Vec q = to_px(a, piece_point(pc, pc->n - 1));
-            r.x = (int)q.x - 2;
-            r.y = (int)q.y + 14;
-        }
+        PangoLayout *pl = name_layout(a, i, i ? &r[0] : NULL, &r[i]);
         set_rgb(cr, PAPER_RGB, 0.85);
-        rounded_rect(cr, r.x - 4, r.y - 1, r.width + 8, r.height + 2, 4);
+        rounded_rect(cr, r[i].x - 4, r[i].y - 1, r[i].width + 8, r[i].height + 2, 4);
         cairo_fill(cr);
         set_rgb(cr, PIECE_RGB[i], 1.0);
-        show_text(cr, pl, r.x + 2, r.y);
+        show_text(cr, pl, r[i].x + 2, r[i].y);
         g_object_unref(pl);
     }
 }
@@ -947,37 +1576,231 @@ static void draw_gap(App *a, cairo_t *cr)
     g_object_unref(pl);
 }
 
-/* Ring round the matched notches; goes underneath the notch marks. */
-static void draw_match_ring(App *a, cairo_t *cr)
+/* ---- the matched badge ----------------------------------------------------- */
+
+/* A stroke on the desk that the badge keeps `clear` px away from. */
+typedef struct {
+    Vec p, q;
+    double clear;
+    gboolean cut; /* part of a cut line or of a notch: never to be covered */
+} Bar;
+
+/* What the badge has to keep off, within reach of the matched notch. */
+typedef struct {
+    GArray *bars;
+    Vec notch;
+    double within; /* strokes further than this from the notch, either way, cannot matter */
+    GdkRectangle name[PIECE_COUNT];
+    double right, bottom; /* of the canvas */
+} Clutter;
+
+static void add_bar(Clutter *c, Vec p, Vec q, double clear, gboolean cut)
+{
+    if (fmax(p.x, q.x) < c->notch.x - c->within || fmin(p.x, q.x) > c->notch.x + c->within
+        || fmax(p.y, q.y) < c->notch.y - c->within || fmin(p.y, q.y) > c->notch.y + c->within)
+        return;
+    Bar bar = { p, q, clear, cut };
+    g_array_append_val(c->bars, bar);
+}
+
+/* Whether the stroke comes within its clearance of the rectangle (as a box
+   grown by the clearance, which errs on the safe side at the corners). */
+static gboolean bar_touches(const Bar *b, double x, double y, double w, double h)
+{
+    double dx = b->q.x - b->p.x, dy = b->q.y - b->p.y, enter = 0.0, leave = 1.0;
+    const double step[4] = { -dx, dx, -dy, dy };
+    const double room[4] = { b->p.x - (x - b->clear), x + w + b->clear - b->p.x,
+                             b->p.y - (y - b->clear), y + h + b->clear - b->p.y };
+    for (int k = 0; k < 4; k++) {
+        if (step[k] == 0.0) {
+            if (room[k] < 0.0)
+                return FALSE;
+        } else if (step[k] < 0.0) {
+            enter = fmax(enter, room[k] / step[k]);
+        } else {
+            leave = fmin(leave, room[k] / step[k]);
+        }
+        if (enter > leave)
+            return FALSE;
+    }
+    return TRUE;
+}
+
+/* The point of the rectangle nearest to `p`. */
+static Vec nearest_in_rect(Vec p, double x, double y, double w, double h)
+{
+    return (Vec){ CLAMP(p.x, x, x + w), CLAMP(p.y, y, y + h) };
+}
+
+/* Whether the badge can go here. With `all`, it must also be wholly on show
+   and off the edges and their names; without, only off the cut lines and the
+   notch marks, for when the desk is too crowded for more. */
+static gboolean badge_fits(const Clutter *c, double x, double y, double w, double h, gboolean all)
+{
+    Vec near = nearest_in_rect(c->notch, x, y, w, h);
+    if (hypot(near.x - c->notch.x, near.y - c->notch.y) < MATCH_RING_PX + 6.0)
+        return FALSE;
+    if (all) {
+        if (x < RULER_W + 4.0 || y < RULER_H + 4.0 || x + w > c->right - 4.0 || y + h > c->bottom - 4.0)
+            return FALSE;
+        for (int i = 0; i < PIECE_COUNT; i++)
+            if (x < c->name[i].x + c->name[i].width + 8 && c->name[i].x - 8 < x + w
+                && y < c->name[i].y + c->name[i].height + 5 && c->name[i].y - 5 < y + h)
+                return FALSE;
+    }
+    for (guint k = 0; k < c->bars->len; k++) {
+        const Bar *b = &g_array_index(c->bars, Bar, k);
+        if ((all || b->cut) && bar_touches(b, x, y, w, h))
+            return FALSE;
+    }
+    return TRUE;
+}
+
+/* Everything drawn near the matched notch that the badge should not cover. */
+static void gather_clutter(App *a, Clutter *c)
+{
+    const CutLine *seam = seam_line(a);
+    for (int i = 0; i < PIECE_COUNT; i++) {
+        const Piece *pc = &a->pat.piece[i];
+        Vec tick = pattern_notch_tick(&a->pat, i), from, to;
+        add_bar(c, c->notch,
+                (Vec){ c->notch.x + tick.x * NOTCH_TICK_PX, c->notch.y + tick.y * NOTCH_TICK_PX }, 6.0, TRUE);
+        if (cut_notch_px(a, i, &from, &to))
+            add_bar(c, from, to, 5.0, TRUE);
+        /* The selected edge's glow and the bands marking its gaps reach 6 px. */
+        for (int k = 1; k < pc->n; k++)
+            add_bar(c, to_px(a, piece_point(pc, k - 1)), to_px(a, piece_point(pc, k)), 8.0, FALSE);
+
+        /* The cut lines as drawn: the seam's one, or each edge's own. */
+        const CutLine *line = seam ? seam : cut_line(a, i);
+        Vec off = seam ? (Vec){ 0.0, 0.0 } : pc->offset;
+        for (int r = 0; r < line->runs && !(seam && i); r++)
+            for (int k = line->run_start[r] + 1; k < line->run_start[r + 1]; k++)
+                add_bar(c, to_px(a, (Vec){ line->pts[k - 1].x + off.x, line->pts[k - 1].y + off.y }),
+                        to_px(a, (Vec){ line->pts[k].x + off.x, line->pts[k].y + off.y }), 6.0, TRUE);
+
+        g_object_unref(name_layout(a, i, i ? &c->name[0] : NULL, &c->name[i]));
+    }
+}
+
+/* Which side of the seam the badge starts on: beyond the second piece's notch
+   tick, or beyond the first's if that is the side with no cut line on it, so
+   that the seam allowance is left clear. */
+static Vec badge_side(App *a)
+{
+    Vec dir = pattern_notch_tick(&a->pat, 1), cut = { 0.0, 0.0 };
+    const CutLine *seam = seam_line(a);
+    for (int i = 0; i < PIECE_COUNT; i++) {
+        const Piece *pc = &a->pat.piece[i];
+        const CutLine *line = seam ? seam : cut_line(a, i);
+        Vec off = seam ? (Vec){ 0.0, 0.0 } : pc->offset, notch = piece_notch(pc), at;
+        double away = cut_line_closest(line, (Vec){ notch.x - off.x, notch.y - off.y }, &at, NULL, NULL);
+        if (away > 0.0) {
+            cut.x += (at.x + off.x - notch.x) / away;
+            cut.y += (at.y + off.y - notch.y) / away;
+        }
+    }
+    if (dir.x * cut.x + dir.y * cut.y > 1e-9)
+        dir = (Vec){ -dir.x, -dir.y };
+    return dir;
+}
+
+/* Where the "Notches matched" badge goes; false when the notches are not
+   matched. It starts just beyond a notch tick, on the side of the seam away
+   from the cut line, and from there moves out and round the notch as little
+   as it takes to cover nothing: no cut line or notch mark on it, neither
+   edge, neither name, and all of it on show. */
+static gboolean match_badge(App *a, Badge *out)
+{
+    if (!a->loaded || !pattern_matched(&a->pat))
+        return FALSE;
+    PangoLayout *pl = text_layout(a, "\u2713 Notches matched", 0.9, TRUE);
+    int tw, th;
+    pango_layout_get_pixel_size(pl, &tw, &th);
+    g_object_unref(pl);
+    double w = tw + 16, h = th + 6, reach = NOTCH_TICK_PX + 12.0;
+
+    Clutter c = { .notch = to_px(a, piece_notch(&a->pat.piece[1])),
+                  .within = reach + BADGE_STEPS * BADGE_STEP_PX + w + h + 10.0,
+                  .right = gtk_widget_get_allocated_width(a->canvas),
+                  .bottom = gtk_widget_get_allocated_height(a->canvas) };
+    c.bars = g_array_new(FALSE, FALSE, sizeof(Bar));
+    gather_clutter(a, &c);
+
+    Vec side = badge_side(a);
+    double best = G_MAXDOUBLE;
+    for (int all = 1; all >= 0 && best == G_MAXDOUBLE; all--) {
+        /* Round the notch from that side, a twenty-fourth of a turn at a time
+           to either hand; the cheapest place that is clear wins. */
+        for (int j = 0; j < 24; j++) {
+            double turn = (j + 1) / 2 * (G_PI / 12) * (j % 2 ? 1.0 : -1.0);
+            double turned = (j + 1) / 2 * BADGE_TURN_PX;
+            if (turned >= best)
+                break;
+            Vec d = { side.x * cos(turn) - side.y * sin(turn), side.x * sin(turn) + side.y * cos(turn) };
+            for (int k = 0; k <= BADGE_STEPS && turned + k * BADGE_STEP_PX < best; k++) {
+                /* The badge hangs off the point this far out: to the side it
+                   is on, or centred over it when straight above or below. */
+                double ax = c.notch.x + d.x * (reach + k * BADGE_STEP_PX);
+                double ay = c.notch.y + d.y * (reach + k * BADGE_STEP_PX);
+                double x = ax - w / 2.0 + CLAMP(d.x * 3.0, -1.0, 1.0) * w / 2.0;
+                double y = ay - h / 2.0 + d.y * h / 2.0;
+                if (badge_fits(&c, x, y, w, h, all)) {
+                    best = turned + k * BADGE_STEP_PX;
+                    out->x = x;
+                    out->y = y;
+                }
+            }
+        }
+    }
+    g_array_free(c.bars, TRUE);
+    if (best == G_MAXDOUBLE) {
+        /* Nowhere is clear: where it would go on an empty desk. */
+        double ax = c.notch.x + side.x * reach, ay = c.notch.y + side.y * reach;
+        out->x = ax - w / 2.0 + CLAMP(side.x * 3.0, -1.0, 1.0) * w / 2.0;
+        out->y = ay - h / 2.0 + side.y * h / 2.0;
+    }
+    out->w = w;
+    out->h = h;
+
+    Vec near = nearest_in_rect(c.notch, out->x, out->y, w, h);
+    double gap = hypot(near.x - c.notch.x, near.y - c.notch.y);
+    out->leader = gap > BADGE_LEADER_PX;
+    if (out->leader) {
+        out->from = (Vec){ c.notch.x + (near.x - c.notch.x) / gap * MATCH_RING_PX,
+                           c.notch.y + (near.y - c.notch.y) / gap * MATCH_RING_PX };
+        out->to = near;
+    }
+    return TRUE;
+}
+
+/* Ring round the matched notches, and the line out to the badge when that
+   has had to move away; both go underneath the notch marks. */
+static void draw_match_ring(App *a, cairo_t *cr, const Badge *badge)
 {
     Vec p = to_px(a, piece_notch(&a->pat.piece[1]));
     set_rgb(cr, MATCH_RGB, 1.0);
-    cairo_set_line_width(cr, 2.6);
     cairo_new_path(cr);
+    if (badge->leader) {
+        cairo_set_line_width(cr, 1.6);
+        cairo_set_line_cap(cr, CAIRO_LINE_CAP_BUTT);
+        cairo_move_to(cr, badge->from.x, badge->from.y);
+        cairo_line_to(cr, badge->to.x, badge->to.y);
+        cairo_stroke(cr);
+    }
+    cairo_set_line_width(cr, 2.6);
     cairo_arc(cr, p.x, p.y, MATCH_RING_PX, 0, 2 * G_PI);
     cairo_stroke(cr);
 }
 
-/* Badge beyond the second piece's tick, on whichever side that points. */
-static void draw_match_badge(App *a, cairo_t *cr)
+static void draw_match_badge(App *a, cairo_t *cr, const Badge *badge)
 {
-    Vec p = to_px(a, piece_notch(&a->pat.piece[1]));
-    Vec tick = pattern_notch_tick(&a->pat, 1);
-    Vec n = { -tick.x, -tick.y };
-
-    set_rgb(cr, MATCH_RGB, 1.0);
     PangoLayout *pl = text_layout(a, "\u2713 Notches matched", 0.9, TRUE);
-    int tw, th;
-    pango_layout_get_pixel_size(pl, &tw, &th);
-    double reach = NOTCH_TICK_PX + 12.0;
-    double ax = p.x - n.x * reach, ay = p.y - n.y * reach;
-    double bw = tw + 16, bh = th + 6;
-    double bx = -n.x >= 0 ? ax : ax - bw;
-    double by = ay - bh / 2.0 + (-n.y) * bh / 2.0;
-    rounded_rect(cr, bx, by, bw, bh, bh / 2.0);
+    set_rgb(cr, MATCH_RGB, 1.0);
+    rounded_rect(cr, badge->x, badge->y, badge->w, badge->h, badge->h / 2.0);
     cairo_fill(cr);
     cairo_set_source_rgb(cr, 1, 1, 1);
-    show_text(cr, pl, bx + 8, by + 3);
+    show_text(cr, pl, badge->x + 8, badge->y + 3);
     g_object_unref(pl);
 }
 
@@ -1016,21 +1839,35 @@ static gboolean on_draw(GtkWidget *widget, cairo_t *cr, gpointer data)
     draw_grid(a, cr, w, h);
 
     if (a->loaded) {
-        gboolean matched = pattern_matched(&a->pat);
+        Badge badge;
+        gboolean matched = match_badge(a, &badge);
         if (!matched)
             draw_gap(a, cr);
+        /* Cut lines go under the edges, which stay as they are: one for the
+           seam while the pieces lie as one, otherwise one for each edge. */
+        const CutLine *seam = seam_line(a);
+        if (seam)
+            draw_seam_cut_line(a, cr, seam);
+        for (int i = 0; i < PIECE_COUNT && !seam; i++)
+            draw_cut_line(a, cr, i);
+        for (int i = 0; i < PIECE_COUNT; i++)
+            draw_gaps(a, cr, i, FALSE);
         /* Selected piece last so it stays on top where the edges overlap. */
         draw_edge(a, cr, 1 - a->selected);
         draw_edge(a, cr, a->selected);
+        for (int i = 0; i < PIECE_COUNT; i++)
+            draw_gaps(a, cr, i, TRUE);
         draw_names(a, cr);
+        for (int i = 0; i < PIECE_COUNT; i++)
+            draw_cut_notch(a, cr, i);
         /* Both notch marks go above everything else on the desk, so the edge
            lying on top never hides the other edge's notch. */
         if (matched)
-            draw_match_ring(a, cr);
+            draw_match_ring(a, cr, &badge);
         draw_notch(a, cr, 1 - a->selected);
         draw_notch(a, cr, a->selected);
         if (matched)
-            draw_match_badge(a, cr);
+            draw_match_badge(a, cr, &badge);
     } else {
         draw_empty(a, cr, w, h);
     }
@@ -1298,6 +2135,14 @@ static gboolean on_key(GtkWidget *widget, GdkEventKey *e, gpointer data)
             if (a->loaded && a->drag == DRAG_NONE)
                 zoom_centre(a, 1 / 1.25);
             return TRUE;
+        case GDK_KEY_bracketright:
+        case GDK_KEY_braceright:
+            act_nudge_allowance(a, step);
+            return TRUE;
+        case GDK_KEY_bracketleft:
+        case GDK_KEY_braceleft:
+            act_nudge_allowance(a, -step);
+            return TRUE;
         }
     }
     if (plain) {
@@ -1341,6 +2186,84 @@ static void on_open_clicked(GtkButton *b, gpointer data) { (void)b; act_open(dat
 static void on_fit_clicked(GtkButton *b, gpointer data) { (void)b; act_fit(data); }
 static void on_zoom_in_clicked(GtkButton *b, gpointer data) { (void)b; zoom_centre(data, 1.25); }
 static void on_zoom_out_clicked(GtkButton *b, gpointer data) { (void)b; zoom_centre(data, 1 / 1.25); }
+
+/* The width steppers move 1 mm, or 0.1 mm with Shift held, like the arrow keys. */
+static double click_step(void)
+{
+    GdkModifierType state = 0;
+    return gtk_get_current_event_state(&state) && (state & GDK_SHIFT_MASK) ? 0.1 : 1.0;
+}
+
+static void on_wider_clicked(GtkButton *b, gpointer data) { (void)b; act_nudge_allowance(data, click_step()); }
+static void on_narrower_clicked(GtkButton *b, gpointer data) { (void)b; act_nudge_allowance(data, -click_step()); }
+static void on_swap_clicked(GtkButton *b, gpointer data) { (void)b; act_swap_side(data); }
+
+/* The cut lines follow the width as it is typed, digit by digit. */
+static void on_width_typed(GtkEditable *editable, gpointer data)
+{
+    App *a = data;
+    double mm;
+    if (a->filling_entry)
+        return;
+    if (parse_width(gtk_entry_get_text(GTK_ENTRY(editable)), &mm))
+        act_set_allowance(a, mm, TRUE);
+    write_report(a);
+}
+
+/* Typing is over: write the width out as the desk holds it, which also puts
+   right anything typed that was not a width. */
+static void width_typing_done(App *a)
+{
+    if (gtk_widget_in_destruction(a->window))
+        return;
+    a->typing_run = FALSE;
+    show_width(a, TRUE);
+    write_report(a);
+}
+
+static void on_width_entered(GtkEntry *entry, gpointer data)
+{
+    App *a = data;
+    (void)entry;
+    width_typing_done(a);
+    /* Hand the arrow keys back to the desk. */
+    gtk_widget_grab_focus(a->canvas);
+}
+
+static gboolean on_width_focus(GtkWidget *widget, GdkEventFocus *e, gpointer data)
+{
+    (void)widget;
+    if (e->in)
+        write_report(data);
+    else
+        width_typing_done(data);
+    return FALSE;
+}
+
+static gboolean on_width_key(GtkWidget *widget, GdkEventKey *e, gpointer data)
+{
+    App *a = data;
+    guint mods = e->state & gtk_accelerator_get_default_mod_mask();
+    (void)widget;
+    if (mods == 0 && e->keyval == GDK_KEY_Escape) {
+        gtk_widget_grab_focus(a->canvas);
+        return TRUE;
+    }
+    if (mods != 0 && mods != GDK_SHIFT_MASK)
+        return FALSE;
+    double step = mods ? 0.1 : 1.0;
+    switch (e->keyval) {
+    case GDK_KEY_Up:
+    case GDK_KEY_KP_Up:
+        act_nudge_allowance(a, step);
+        return TRUE;
+    case GDK_KEY_Down:
+    case GDK_KEY_KP_Down:
+        act_nudge_allowance(a, -step);
+        return TRUE;
+    }
+    return FALSE;
+}
 
 static void on_destroy(GtkWidget *widget, gpointer data)
 {
@@ -1450,6 +2373,51 @@ static GtkWidget *build_panel(App *a)
     a->diff_after = value_row(grid, 1, "Notch to end");
     a->diff_total = value_row(grid, 2, "Whole seam");
 
+    section_title(panel, "SEAM ALLOWANCE", FALSE);
+    GtkWidget *row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    gtk_box_pack_start(GTK_BOX(row), plain_label("Width", "dim", 0.0), TRUE, TRUE, 0);
+    GtkWidget *stepper = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+    gtk_style_context_add_class(gtk_widget_get_style_context(stepper), "linked");
+    a->allow_minus = tool_button(a, stepper, "\u2212",
+                                 "Narrow the seam allowance by 1 mm ([); with Shift, 0.1 mm",
+                                 G_CALLBACK(on_narrower_clicked));
+    a->allow_entry = gtk_entry_new();
+    gtk_entry_set_width_chars(GTK_ENTRY(a->allow_entry), 6);
+    gtk_entry_set_max_width_chars(GTK_ENTRY(a->allow_entry), 6);
+    gtk_entry_set_max_length(GTK_ENTRY(a->allow_entry), 12);
+    gtk_entry_set_alignment(GTK_ENTRY(a->allow_entry), 1.0);
+    gtk_entry_set_input_purpose(GTK_ENTRY(a->allow_entry), GTK_INPUT_PURPOSE_NUMBER);
+    gtk_widget_set_tooltip_text(a->allow_entry,
+                                "Seam allowance in millimetres, 0 to 150. The cut lines follow "
+                                "as you type; Up and Down nudge 1 mm (Shift: 0.1 mm)");
+    g_signal_connect(a->allow_entry, "changed", G_CALLBACK(on_width_typed), a);
+    g_signal_connect(a->allow_entry, "activate", G_CALLBACK(on_width_entered), a);
+    g_signal_connect(a->allow_entry, "focus-in-event", G_CALLBACK(on_width_focus), a);
+    g_signal_connect(a->allow_entry, "focus-out-event", G_CALLBACK(on_width_focus), a);
+    g_signal_connect(a->allow_entry, "key-press-event", G_CALLBACK(on_width_key), a);
+    gtk_box_pack_start(GTK_BOX(stepper), a->allow_entry, FALSE, FALSE, 0);
+    a->allow_plus = tool_button(a, stepper, "+",
+                                "Widen the seam allowance by 1 mm (]); with Shift, 0.1 mm",
+                                G_CALLBACK(on_wider_clicked));
+    gtk_box_pack_start(GTK_BOX(row), stepper, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(row), plain_label("mm", "dim", 0.0), FALSE, FALSE, 0);
+    gtk_widget_set_margin_bottom(row, 6);
+    gtk_box_pack_start(GTK_BOX(panel), row, FALSE, FALSE, 0);
+    grid = section_grid(panel);
+    a->allow_shown = value_row(grid, 0, "Cut line");
+    GtkWidget *swap_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+    gtk_widget_set_margin_top(swap_row, 8);
+    a->allow_swap = tool_button(a, swap_row, "Swap side",
+                                "Draw the cut lines on the other side of the seam",
+                                G_CALLBACK(on_swap_clicked));
+    gtk_box_pack_start(GTK_BOX(panel), swap_row, FALSE, FALSE, 0);
+    a->allow_note = plain_label("", "dim", 0.0);
+    gtk_label_set_line_wrap(GTK_LABEL(a->allow_note), TRUE);
+    gtk_label_set_max_width_chars(GTK_LABEL(a->allow_note), 30);
+    gtk_widget_set_margin_top(a->allow_note, 8);
+    gtk_widget_set_no_show_all(a->allow_note, TRUE);
+    gtk_box_pack_start(GTK_BOX(panel), a->allow_note, FALSE, FALSE, 0);
+
     GtkWidget *scroll = gtk_scrolled_window_new(NULL, NULL);
     gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll), GTK_POLICY_NEVER,
                                    GTK_POLICY_AUTOMATIC);
@@ -1506,9 +2474,9 @@ static void build_window(App *a)
     a->btn_reset = tool_button(a, bar, "Reset layout",
                                "Lay the edges side by side again, neither turned over (R)",
                                G_CALLBACK(on_reset_clicked));
-    a->btn_undo = tool_button(a, bar, "Undo", "Undo the last move (Ctrl+Z)",
+    a->btn_undo = tool_button(a, bar, "Undo", "Undo the last move or change of seam allowance (Ctrl+Z)",
                               G_CALLBACK(on_undo_clicked));
-    a->btn_redo = tool_button(a, bar, "Redo", "Redo the move (Ctrl+Shift+Z)",
+    a->btn_redo = tool_button(a, bar, "Redo", "Redo it (Ctrl+Shift+Z)",
                               G_CALLBACK(on_redo_clicked));
 
     GtkWidget *zoom = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);

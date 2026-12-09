@@ -1,4 +1,5 @@
-/* Remembers, per user, where the edges of each pattern file were left. */
+/* Remembers, per user, where the edges of each pattern file were left and the
+   seam allowance they were given. */
 #ifndef SEAM_STORE_H
 #define SEAM_STORE_H
 
@@ -10,6 +11,8 @@ typedef struct {
     Vec offset[PIECE_COUNT];
     gboolean flipped[PIECE_COUNT];
     int selected;
+    double allowance; /* seam allowance in mm, 0 for none */
+    gboolean allowance_swapped;
 } SavedLayout;
 
 /* The file the layouts are kept in (caller frees). */

@@ -53,6 +53,10 @@ gboolean store_load(const char *pattern_path, SavedLayout *out)
     if (ok) {
         int selected = g_key_file_get_integer(kf, group, "selected", NULL) - 1;
         out->selected = selected >= 0 && selected < PIECE_COUNT ? selected : 0;
+        /* Absent in layouts saved before there was a seam allowance. */
+        double allowance = g_key_file_get_double(kf, group, "allowance", NULL);
+        out->allowance = isfinite(allowance) && allowance > 0.0 ? fmin(allowance, MAX_ALLOWANCE_MM) : 0.0;
+        out->allowance_swapped = g_key_file_get_boolean(kf, group, "allowance-swapped", NULL);
     }
     g_key_file_free(kf);
     g_free(group);
@@ -82,6 +86,8 @@ gboolean store_save(const char *pattern_path, const SavedLayout *layout, GError 
         g_key_file_set_boolean(kf, group, key, layout->flipped[i]);
     }
     g_key_file_set_integer(kf, group, "selected", layout->selected + 1);
+    g_key_file_set_double(kf, group, "allowance", layout->allowance);
+    g_key_file_set_boolean(kf, group, "allowance-swapped", layout->allowance_swapped);
 
     gboolean ok = TRUE;
     if (g_mkdir_with_parents(dir, 0700) != 0) {
